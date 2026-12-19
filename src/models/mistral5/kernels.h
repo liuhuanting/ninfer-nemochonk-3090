@@ -145,6 +145,9 @@ inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; 
 inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
 
 int index_rows(int context, int n);
+// Selection over ordered score rows already computed, with the same increasing-index output.
+void select_scores(const unsigned* scores, const int* position, int first, int keys_end,
+                   int stride, int* top, int n, cudaStream_t stream);
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions. A call of a few tokens

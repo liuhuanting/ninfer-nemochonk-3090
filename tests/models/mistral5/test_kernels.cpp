@@ -974,6 +974,63 @@ void attention(int base, int n, bool fp8, bool round_kv) {
                     base, n, 2e-6, .004);
 }
 
+// The ordered-key radix selection itself, without an attention cache: random rows, heavy ties and
+// a tie at the selection boundary, through the register-cached 8K path and the general 64K/215K
+// path. The reference is the serial order-key sort with the lower index winning every tie.
+void selection_parity() {
+    struct Case {
+        int n, mode, align;
+    };
+    const Case cases[] = {
+        {2049, 0, 0},   {2049, 1, 0},   {2049, 2, 0},
+        {8192, 0, 1},   {8192, 1, 1},   {8192, 2, 1},
+        {65536, 0, 0},  {65536, 1, 3},  {65536, 2, 0},
+        {215000, 0, 0}, {215000, 1, 1}, {215000, 2, 3},
+    };
+    for (const auto& c : cases) {
+        const int stride = c.n + 4;
+        Array<unsigned> scores(stride + c.align);
+        Array<int> pos(1), top(index_top);
+        std::vector<std::pair<unsigned, int>> reference(c.n);
+        std::mt19937 own(9187 + c.n * 11 + c.mode * 101 + c.align);
+        for (int i = 0; i < c.n; ++i) {
+            unsigned key = 0;
+            if (c.mode == 0) {
+                key = own();
+            } else if (c.mode == 1) {
+                key = own() & 3u;
+            } else if (i < 600) {
+                key = 0xffffffffu;
+            } else if (i < 4600) {
+                key = 0xfffffffeu;
+            } else {
+                key = own() & 0xffu;
+            }
+            scores.host[c.align + i] = key;
+            reference[i] = {key, i};
+        }
+        std::fill(top.host.begin(), top.host.end(), -1);
+        pos[0] = c.n - 1;
+        scores.upload();
+        pos.upload();
+        top.upload();
+        k::select_scores(scores.p() + c.align, pos.p(), 0, 0, stride, top.p(), 1, nullptr);
+        top.load();
+        std::sort(reference.begin(), reference.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::vector<int> expected;
+        expected.reserve(index_top);
+        for (int i = 0; i < index_top; ++i) { expected.push_back(reference[i].second); }
+        std::sort(expected.begin(), expected.end());
+        expect(top.host == expected,
+               "radix selection parity n=" + std::to_string(c.n) +
+                   " mode=" + std::to_string(c.mode) +
+                   " align=" + std::to_string(c.align));
+    }
+    std::cout << "Mistral 5 radix selection parity passed (8K, 64K, 215K; random and ties)\n";
+}
+
 double half_at(const unsigned char* scales, int group) {
     std::uint16_t bits;
     std::memcpy(&bits, scales + 2 * group, 2);
@@ -1307,6 +1364,7 @@ int main() {
             wide_products(700, 12288, 1500, true, true);
         }
         routing();
+        selection_parity();
         products(1, selected);
         products(6, 14);
         products(190, 14);
