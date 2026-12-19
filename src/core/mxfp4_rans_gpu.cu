@@ -112,7 +112,10 @@ __global__ void __launch_bounds__(kWarps * 32)
             reinterpret_cast<const std::uint16_t*>(seg + sizeof(std::uint32_t) * kMxfp4Lanes);
         const std::uint16_t* stop =
             reinterpret_cast<const std::uint16_t*>(source + header.offsets[segment + 1]);
-        std::uint32_t x   = reinterpret_cast<const std::uint32_t*>(seg)[lane];
+        // Segment starts are only 2-byte aligned in the wire format: assemble the lane's
+        // state from its two halves instead of loading a word.
+        const auto* state_halves = reinterpret_cast<const std::uint16_t*>(seg);
+        std::uint32_t x = state_halves[2 * lane] | (std::uint32_t(state_halves[2 * lane + 1]) << 16);
         std::uint8_t* out = target + std::size_t(segment) * kMxfp4SegmentBytes;
         // Scales first: 128 groups of 32 consecutive scales, this warp's lanes in order.
         for (std::uint32_t g = 0; g < kMxfp4Restart / kMxfp4Lanes; ++g) {
