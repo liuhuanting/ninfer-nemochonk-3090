@@ -61,9 +61,13 @@ Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`
 | **`sync/upstream-2026-12-18-p2` (`a8ff15448`)** | **MXFP8** | **256K** | **`77.22`** *(3-run avg)* | **`70.94`** *(3-run avg)* | `7.31 s` / `14.58 s` | **5,686** | **`4.998530` / `4.998757`** | **Validated (fallback)** |
 | **`opt/prefill-mtp-3090` (`bc4029daa`)** | **MXFP8** | **256K** | `76.87` *(med `77.30`)* | `72.83` *(med `73.65`)* | `6.32 s` / `12.83 s` | `5,664` | `4.998530` / `4.998757` | Fallback |
 | `sync/upstream-2026-12-19-p3` (`393711c1b`) | MXFP8 | 256K | `76.95` *(clean rerun)* | `73.78` *(clean rerun)* | `6.13 s` / `12.31 s` | `5,664` | `4.998530` / `4.998757` | Fallback |
-| **`opt/1033-prefill-counters` (`b68f55006`)** | **MXFP8** | **256K** | **`77.22 tok/s`** | **`72.09 tok/s`** | **`5.81 s` / `11.52 s`** | **5,665** | **`4.992014` / `4.998757`** | **Live & validated** |
+| `opt/1033-prefill-counters` (`b68f55006`) | MXFP8 | 256K | `77.22 tok/s` | `72.09 tok/s` | `5.81 s` / `11.52 s` | `5,665` | `4.992014` / `4.998757` | Fallback |
+| `opt/fill-ahead-spans` (`34f5fc3bd`) | MXFP8 | 256K | `79.35 tok/s` | `73.50 tok/s` | `5.55 s` *(warm)* / `11.49 s` | `5,665` | `4.992014` / `4.998757` | Fallback |
+| `sync/upstream-2026-12-19-p4` (`cd8e77eba` + `ff52ce9bc`) | MXFP8 | 256K | — | — | `20.88 s` `@64K` / `70.14 s` `@215K` | `5,665` | `4.992014` / `4.998757` | Fallback (`#1035`, `#1040`, `#1055`) |
+| `opt/flashbang-ports-3090` (`df65dd66d`) | MXFP8 | 256K | `76.45 tok/s` | `72.65 tok/s` | `5.80 s` / `11.71 s` | `5,713` (`4,307` locked) | `4.996087` / `4.998757` | Fallback |
+| **`opt/basalt-lossless-3090` (`e6faef2de`)** | **MXFP8** | **256K** | *(not swept)* | *(not swept)* | *(not swept)* | **`5,835` (`4,430` locked)** | **`4.996087` / `4.998757`** | **Live & validated** |
 
-*(Commit `b68f55006` fixes an upstream `#1033` FP32 rounding regression in `recurrence.cu` — dropping wide PPL from upstream's `5.009935` to **`4.992014`**, beating `393711c1b`'s `4.998530` while matching decode bit-exact across `25.16M` captured outputs and cutting `64K` prefill to **`20.88 s` (`3,088 tok/s`)** and `~215K` to **`70.48 s` (`3,048 tok/s`, `-15 GiB` disk)**.)*
+*(On top of `b68f55006`: `34f5fc3bd` preserves next-layer prefetch across narrow same-layer span tails; `cd8e77eba` + `ff52ce9bc` add `#1035` SSE2 `stream_copy.h`, opt-in `#1040` `--fast-prefill` (off by default), and `#1055` RTX 3090 route-profile keys; `df65dd66d` ports fixed-VA `workspace_arena` aliasing (`+152 MiB`), compact FP8 attention SMEM, fused tiled GDP conv launches, `sm_80+` `TC-WY` GDP (`wide` PPL `4.992014 → 4.996087`), 3-deep `26 MiB` ahead H2D ring, and fused `advance_draft` projections; **`e6faef2de`** ports lossless Basalt `sm_86` wins — 3-pass `11+11+10`-bit radix `select_radix.cuh`, main-stream `route()`/doorbell before `mixer()`, CUDA 13 `cudaMemcpyBatchAsync`, per-layer slot logging, and chunk-aware fixed-VA prompt-span borrowing (`+392 MiB`, `14,990 → 15,382 MiB` expert cache, `+123` permanently locked experts: `4,307 → 4,430`).)*
 
 ### Additional `bc4029daa` metrics (3-run medians / averages vs `a8ff15448`)
 - **Prefill / TTFT:** `16K` cold **`6.318 s`** vs `7.312 s` (**`-13.6%`**, `2,616` vs `2,260 tok/s`); `2,366`-token delta **`2.074 s`** vs `2.091 s` (transfer-bound floor: `22.62` vs `22.69 GiB` H2D); `32K`-on-`64K` **`12.829 s`** vs `14.577 s` (**`-12.0%`**, `2,517` vs `2,216 tok/s`); `64K` cold `23.455 s` vs `23.256 s`; `~215K` single-run probe `80.165 s` (`73.3 tok/s` decode) vs `83.362 s` (`70.5 tok/s`).
@@ -89,7 +93,7 @@ This repository is **portable across any RTX 3090 (`sm_86`) Linux/Windows build 
 - **Zero machine-specific paths or CPU hardcodes:** No local model paths, hostnames, SM-count constants, or CPU-brand compiler flags (`-mtune` is not used). `CpuExperts` auto-detects AVX2/AVX-512 and dynamically balances CPU vs PCIe misses by measured speed; GPU memory/cache layout is sized via `cudaMemGetInfo()` at startup. Also compatible with newer Ampere/Ada/Blackwell GPUs (`-DCMAKE_CUDA_ARCHITECTURES=...`).
 - **Tuned for a 32 GB system RAM ceiling (`~30.7 GiB` usable):**
   - `--expert-host-mib 26500 --host-cache-mib 512` fits alongside the `1.5 GiB` mapped token embedding, `32 MiB` staging, and OS pages (`~29.4 GiB` RSS).
-  - **Pinning auto-estimate (`src/models/mistral5/model.cpp`):** Estimates non-expert device allocations (`kFixed = 4960 MiB` + `5248 B/token`) assuming `--kv-dtype fp8` and `--max-concurrency 1` so host RAM pinning avoids duplicating VRAM slots. If you change `--kv-dtype` (e.g. `bf16`) or concurrency, pass `--expert-cache-mib` explicitly so host pinning assumes the real cache size.
+  - **Pinning auto-estimate (`src/models/mistral5/model.cpp`):** Estimates non-expert device allocations (`kFixed = 4808 MiB` + `5248 B/token`, sharing chunk-aware prompt-span borrowing metadata with `executor.cpp`) assuming `--kv-dtype fp8` and `--max-concurrency 1` so host RAM pinning avoids duplicating VRAM slots. If you change `--kv-dtype` (e.g. `bf16`) or concurrency, pass `--expert-cache-mib` explicitly so host pinning assumes the real cache size.
   - **`--expert-cache-adaptive` scope:** Currently requires `--max-concurrency 1` without `--spec mtp` or `--tensor-parallel`.
 - **If you have `64 GB+` system RAM:** You can pin the entire ~`45 GiB` expert table (`--expert-host-mib 48000`) and raise `--host-cache-mib` (`4096–8192`) to eliminate all NVMe expert misses while keeping every `sm_86` kernel, Q6/mixed weight, and KV-lending speedup.
 
@@ -141,7 +145,11 @@ Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host 
 ## Repository branches
 
 - `nemochonk-3090` — default landing branch (latest merged NemoChonk-3090 tree + this README)
-- `opt/1033-prefill-counters` — live `#1033` FP32-exact staged scan + `/stats` `fill_ahead()` / respell counters (`b68f55006`)
+- `opt/basalt-lossless-3090` — live lossless Basalt `sm_86` ports (`e6faef2de`: 3-pass radix `select`, main-stream `route()`/doorbell, `cudaMemcpyBatchAsync`, fixed-VA prompt-span borrowing `+392 MiB` / `4,430` locked)
+- `opt/flashbang-ports-3090` — Flashbang `sm_86` ports (`df65dd66d`: `workspace_arena` aliasing, FP8 SMEM compaction, fused GDP conv, `TC-WY` GDP, 3-deep `26 MiB` ahead ring, fused `advance_draft`)
+- `sync/upstream-2026-12-19-p4` — upstream sync pass 4 (`cd8e77eba` + `ff52ce9bc`: `#1035`, opt-in `#1040` `--fast-prefill`, `#1055` RTX 3090 profiles)
+- `opt/fill-ahead-spans` — narrow same-layer tail prefetch fix (`34f5fc3bd`)
+- `opt/1033-prefill-counters` — `#1033` FP32-exact staged scan + `/stats` `fill_ahead()` / respell counters (`b68f55006`)
 - `sync/upstream-2026-12-19-p3` — upstream sync pass 3 (`393711c1b`: `#1018–#1021`, `#1023–#1026`, `#1030`)
 - `opt/prefill-mtp-3090` — prefill/TTFT + `#1013`/`#1015`/`#1016`/`#1017` stack (`bc4029daa`: vectorized row decode, `64×64` MXFP4 tiles, 5-chunk `10,240` span)
 - `sync/upstream-2026-12-18-p2` — upstream sync pass 2 (`a8ff15448`: `#975` MXFP8 + E4M3 LUT, `#977` `2 MiB` paged KV `kKvHeadroom=0`, `#978` BF16 `expert_relu2` + bit-exact AVX2, `#995`, `#998` rewind, `#1007`)
