@@ -1429,9 +1429,11 @@ __global__ void rans_inspect(const void* const* table, const std::int32_t* ids, 
         for (std::uint32_t at = threadIdx.x; at < kRRaw; at += blockDim.x) {
             if (data[at] != want[at]) { atomicAdd(failures, 1ull); }
         }
+        const auto* next_want =
+            expected + ((std::size_t(layer) * kRExperts + expert + 1) * 2 + b) * kRRaw;
         for (int at = int(threadIdx.x); at < kTail; at += int(blockDim.x)) {
             const unsigned char value = data[kRRaw + at];
-            if (value && (expert + 1 == kRExperts || value != want[kRRaw + at])) {
+            if (value && (expert + 1 == kRExperts || value != next_want[at])) {
                 atomicAdd(failures, 1ull);
             }
         }
