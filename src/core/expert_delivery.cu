@@ -1777,6 +1777,12 @@ struct ExpertDelivery::Impl {
             delta.copied_bytes += piece.stored ? piece.stored : piece.bytes;
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
+        if (any_rans) {
+            auto& stage = rans_stage(stream);
+            transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
+            stage.copies.clear();
+            launch(stream);
+        }
         flush_reads(stream);
         if (any_rans) { launch_decode(stream, rans_stage(stream)); }
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
@@ -2046,6 +2052,11 @@ struct ExpertDelivery::Impl {
                 written = blob.bytes;
                 delta.copied_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
             }
+        }
+        if (any_rans && !rans_round.copies.empty()) {
+            transfer_batch(rounds, rans_round.copies, cudaMemcpyHostToDevice);
+            rans_round.copies.clear();
+            launch(rounds);
         }
         if (!reads.empty() || !window_reads.empty()) {
             if (direct) {
