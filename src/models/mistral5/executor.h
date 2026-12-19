@@ -18,6 +18,7 @@ struct Options {
     KvForm kv_form = KvForm::Exact;
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
+    std::uint64_t rans_vram_bytes{}; // ExpertDeliveryOptions::rans_vram_bytes
     bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
     bool adaptive_cache{}; // lend unused KV backing to the expert cache
     std::optional<ExpertRouteCounts> profile;

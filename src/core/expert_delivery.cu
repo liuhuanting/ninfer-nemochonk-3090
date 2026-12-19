@@ -353,6 +353,9 @@ struct ExpertDelivery::Impl {
         std::uint64_t bytes = 0;
         std::uint64_t stored = 0; // NMR1 stored bytes of `bytes` raw bytes; 0: verbatim
         std::uint64_t tail = 0;   // the blob's zero tail, for the decoder's guard
+        // The compressed tier's key for this blob (~0: none), and the tier run holding its
+        // stored bytes when a flush can decode from there instead of staging (~0: miss).
+        std::uint64_t tier_key = ~0ULL, tier_offset = ~0ULL;
     };
 
     RankContext rank;
@@ -464,6 +467,8 @@ struct ExpertDelivery::Impl {
         std::uint32_t max_segments = 0;
         std::vector<Mxfp4RansJob> pending;
         std::vector<StagedCopy> copies;
+        std::vector<StagedCopy> tier_copies; // arena -> compressed tier retentions
+        std::vector<std::uint64_t> tier_keys; // their directory keys, this flush
     };
     bool any_rans = false;
     RansStage rans_call, rans_round, rans_ahead;
@@ -477,6 +482,20 @@ struct ExpertDelivery::Impl {
         bool has_device_alias = false;
     };
     std::map<std::uintptr_t, HostArena> host_arenas;
+    // The compressed device tier: a fixed-VA growable region whose mapped granules shrink
+    // first under KV pressure. Entries are retained copies of staged NMR1 blobs, decoded
+    // in place of a bus copy on later misses; the host or file always keeps the original.
+    Storage rans_tier;
+    CompressedArena tier_arena{0};
+    struct TierEntry { std::uint64_t offset = 0, stored = 0, stamp = 0; };
+    std::map<std::uint64_t, TierEntry> tier_directory;
+    std::uint64_t tier_clock = 0;
+    std::atomic<std::uint32_t> tier_blobs{0}, tier_experts{0}, tier_unique{0};
+    [[nodiscard]] static std::uint64_t tier_key_of(std::size_t layer, std::int32_t expert,
+                                                   std::size_t blob) noexcept {
+        return (std::uint64_t(layer) << 32) | (std::uint64_t(std::uint32_t(expert)) << 8) |
+               std::uint64_t(blob);
+    }
     std::vector<DirectRead> direct_reads;
     std::uint64_t round_window = 0;
     std::atomic<bool> stopping{false};
@@ -854,11 +873,25 @@ struct ExpertDelivery::Impl {
             rans_error.fill();
             allocation.metadata_bytes += rans_error.backing_bytes();
             build_host_arenas();
+            if (options.rans_vram_bytes && options.elastic) {
+                const std::uint64_t granule = vmm::granularity(rank.device);
+                if (granule) {
+                    const std::uint64_t reserve =
+                        checked_add(options.rans_vram_bytes, granule - 1) / granule * granule;
+                    rans_tier.growable = GrowableRegion(reserve, {.device = rank.device});
+                    rans_tier.p = rans_tier.growable.data();
+                    rans_tier.bytes = 0;
+                    tier_arena = CompressedArena(reserve);
+                }
+            }
         }
         const std::uint64_t remaining = available();
         // Automatic slots may use only whole physical granules inside the remaining budget.
         // An explicit request must preserve the same reserve, including VMM rounding.
-        const auto budget = options.cache_bytes.value_or(remaining / cache_granule * cache_granule);
+        const std::uint64_t tier_hold =
+            rans_tier.growable ? std::min<std::uint64_t>(tier_arena.capacity(), remaining) : 0;
+        const auto budget = options.cache_bytes.value_or(
+            (remaining - tier_hold) / cache_granule * cache_granule);
         const auto counts = fill_pools(budget, std::vector<std::uint32_t>(pools.size(), 0));
         std::uint64_t cache_bytes = 0, reserve = 0;
         std::int32_t first = 0;
@@ -915,6 +948,22 @@ struct ExpertDelivery::Impl {
         cache_span = options.elastic ? cache.growable.bytes() : cache.bytes;
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
+        if (rans_tier.growable) {
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            const std::uint64_t granule = rans_tier.growable.granule();
+            const std::uint64_t room =
+                free > options.keep_free_bytes
+                    ? std::min(tier_arena.capacity(),
+                               (free - options.keep_free_bytes) / granule * granule)
+                    : 0;
+            if (room && rans_tier.growable.map(0, room)) {
+                rans_tier.bytes = room;
+                allocation.compressed_bytes = rans_tier.growable.mapped_bytes();
+                std::fprintf(stderr, "expert delivery: NMR1 compressed tier %.0f MiB mapped\n",
+                             double(allocation.compressed_bytes) / 1048576);
+            }
+        }
         call_routed.assign(max_experts, 0);
         call_cpu.assign(max_experts, 0);
         call_count.assign(max_experts, 0);
@@ -1119,6 +1168,7 @@ struct ExpertDelivery::Impl {
         for (auto& bank : banks) { function(bank); }
         for (auto& layer : layers) { function(layer.tables); }
         if (rans_error.bytes) { function(rans_error); }
+        if (rans_tier.growable) { function(rans_tier); }
         for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
             if (stage->arena.bytes) { function(stage->arena); }
             for (auto& d : stage->descriptors) {
@@ -1361,7 +1411,7 @@ struct ExpertDelivery::Impl {
         std::byte* base = lent_base(l);
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = layers[li].source.experts[std::size_t(e)][b];
-            add_piece(base + slot_offset[b], blob);
+            add_piece(base + slot_offset[b], blob, tier_key_of(li, e, b));
             if (written[b] > blob.bytes) {
                 zeroes.push_back({base + slot_offset[b] + blob.bytes, written[b] - blob.bytes});
             }
@@ -1388,7 +1438,8 @@ struct ExpertDelivery::Impl {
 
     // Queue a host-to-device copy, extending the previous piece when both its source and its
     // target continue it.
-    void add_piece(std::byte* target, const ExpertBlob& blob) {
+    void add_piece(std::byte* target, const ExpertBlob& blob,
+                   std::uint64_t tier_key = ~0ULL) {
         if (!pieces.empty() && !blob.stored_bytes && !pieces.back().stored) {
             auto& last = pieces.back();
             const bool target_follows = last.target + last.bytes == target;
@@ -1422,6 +1473,14 @@ struct ExpertDelivery::Impl {
         piece.bytes = blob.bytes;
         piece.stored = blob.stored_bytes;
         piece.tail = blob.zero_tail;
+        piece.tier_key = tier_key;
+        if (blob.stored_bytes && tier_key != ~0ULL && rans_tier.growable) {
+            if (const auto it = tier_directory.find(tier_key);
+                it != tier_directory.end() && it->second.stored == blob.stored_bytes) {
+                piece.tier_offset = it->second.offset;
+                it->second.stamp = ++tier_clock;
+            }
+        }
         pieces.push_back(std::move(piece));
     }
 
@@ -1551,12 +1610,68 @@ struct ExpertDelivery::Impl {
         return stream == copies ? rans_call : stream == rounds ? rans_round : rans_ahead;
     }
 
+    // Drops the tier's least recently used entries until `bytes` fit (or it is empty).
+    void tier_evict(std::uint64_t bytes) {
+        while (!tier_directory.empty() &&
+               tier_arena.largest_free() < CompressedArena::round(bytes)) {
+            auto oldest = tier_directory.begin();
+            for (auto it = tier_directory.begin(); it != tier_directory.end(); ++it) {
+                if (it->second.stamp < oldest->second.stamp) { oldest = it; }
+            }
+            tier_forget(oldest);
+        }
+    }
+    void tier_forget(std::map<std::uint64_t, TierEntry>::iterator it) {
+        const std::uint64_t key = it->first;
+        tier_arena.free(it->second.offset, it->second.stored);
+        tier_directory.erase(it);
+        tier_blobs.fetch_sub(1, std::memory_order_relaxed);
+        const std::uint64_t sibling = key ^ 1;
+        if (tier_directory.contains(sibling)) {
+            tier_experts.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    // Retains the staged bytes at `source` (device) under `key`: a device copy on `stream`
+    // queued with the stage's other work, decoded by later misses instead of a bus copy.
+    void tier_retain(RansStage& stage, std::uint64_t key, const std::byte* source,
+                     std::uint64_t stored, bool unique) {
+        if (!rans_tier.growable || !rans_tier.growable.mapped_bytes() ||
+            tier_directory.contains(key)) {
+            return;
+        }
+        auto offset = tier_arena.allocate(stored);
+        if (!offset) {
+            tier_evict(stored);
+            offset = tier_arena.allocate(stored);
+            if (!offset) { return; }
+        }
+        if (!rans_tier.growable.mapped(*offset, stored)) {
+            tier_arena.free(*offset, stored);
+            return;
+        }
+        stage.tier_copies.push_back({static_cast<std::byte*>(rans_tier.p) + *offset,
+                                     reinterpret_cast<const std::uint8_t*>(source),
+                                     std::size_t(stored)});
+        tier_directory.emplace(key, TierEntry{*offset, stored, ++tier_clock});
+        stage.tier_keys.push_back(key);
+        tier_blobs.fetch_add(1, std::memory_order_relaxed);
+        if (tier_directory.contains(key ^ 1)) {
+            tier_experts.fetch_add(1, std::memory_order_relaxed);
+            if (unique) { tier_unique.fetch_add(1, std::memory_order_relaxed); }
+        }
+    }
+
     // Launches a stage's pending decodes on `stream`: its staged pinned copies, its
     // descriptor upload, then the kernel, in that order.
     void launch_decode(cudaStream_t stream, RansStage& stage) {
         if (stage.pending.empty()) { return; }
         transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
         stage.copies.clear();
+        if (!stage.tier_copies.empty()) {
+            launch(stream);
+            transfer_batch(stream, stage.tier_copies, cudaMemcpyDeviceToDevice);
+            stage.tier_copies.clear();
+        }
         const int u = stage.next_upload;
         stage.next_upload = 1 - u;
         CUDA_CHECK(ninfer::wait_for_event(stage.uploaded[u]));
@@ -1570,6 +1685,7 @@ struct ExpertDelivery::Impl {
                               static_cast<std::uint32_t*>(rans_error.p), stream);
         record(stage.uploaded[u], stream);
         stage.pending.clear();
+        stage.tier_keys.clear();
         stage.max_segments = 0;
     }
 
@@ -1578,6 +1694,16 @@ struct ExpertDelivery::Impl {
     // A full arena decodes what it holds first; same-stream order makes the reuse safe.
     void stage_rans(const Piece& piece, ExpertDeliveryStats& delta, cudaStream_t stream) {
         auto& stage = rans_stage(stream);
+        if (piece.tier_offset != ~0ULL) {
+            if (stage.pending.size() == kRansJobs) { launch_decode(stream, stage); }
+            stage.pending.push_back(
+                {static_cast<const std::byte*>(rans_tier.p) + piece.tier_offset,
+                 piece.target, std::uint32_t(piece.stored), std::uint32_t(piece.bytes),
+                 std::uint32_t(piece.tail), 0});
+            stage.max_segments = std::max(
+                stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+            return;
+        }
         const std::uint64_t room = CompressedArena::round(piece.stored);
         if (stage.cursor + room > kRansArenaBytes || stage.pending.size() == kRansJobs) {
             flush_reads(stream);
@@ -1615,6 +1741,9 @@ struct ExpertDelivery::Impl {
         stage.max_segments = std::max(
             stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
         stage.cursor += room;
+        if (piece.tier_key != ~0ULL) {
+            tier_retain(stage, piece.tier_key, at, piece.stored, !piece.pinned);
+        }
     }
 
     // After a stream's decodes have finished: a malformed stream anywhere since the last
@@ -1827,6 +1956,31 @@ struct ExpertDelivery::Impl {
                 std::byte* target = slot_blob(d.slot, b);
                 if (blob.stored_bytes) {
                     auto& stage = rans_round;
+                    const std::uint64_t key = tier_key_of(d.layer, d.expert, b);
+                    if (rans_tier.growable) {
+                        if (const auto it = tier_directory.find(key);
+                            it != tier_directory.end() &&
+                            it->second.stored == blob.stored_bytes) {
+                            it->second.stamp = ++tier_clock;
+                            if (stage.pending.size() == kRansJobs) {
+                                launch_decode(rounds, stage);
+                            }
+                            stage.pending.push_back(
+                                {static_cast<const std::byte*>(rans_tier.p) + it->second.offset,
+                                 target, std::uint32_t(blob.stored_bytes),
+                                 std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail), 0});
+                            stage.max_segments = std::max(
+                                stage.max_segments,
+                                std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                            auto& written = slots[std::size_t(d.slot)].written[b];
+                            if (written > blob.bytes) {
+                                zero(rounds, target + blob.bytes, written - blob.bytes);
+                            }
+                            written = blob.bytes;
+                            delta.copied_bytes += blob.stored_bytes;
+                            continue;
+                        }
+                    }
                     const std::uint64_t need = CompressedArena::round(blob.stored_bytes);
                     if (stage.cursor + need > kRansArenaBytes ||
                         stage.pending.size() == kRansJobs) {
@@ -1859,6 +2013,7 @@ struct ExpertDelivery::Impl {
                         stage.max_segments,
                         std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
                     stage.cursor += need;
+                    tier_retain(stage, key, at, blob.stored_bytes, !blob.pinned);
                 } else if (blob.pinned) {
                     transfer(rounds, target, blob.pinned, device_source(blob), blob.bytes,
                              cudaMemcpyHostToDevice);
@@ -1940,7 +2095,8 @@ struct ExpertDelivery::Impl {
         const auto blobs = layer.source.experts.front().size();
         for (std::size_t b = 0; b < blobs; ++b) {
             for (const auto e : experts) {
-                add_piece(bank_blob(k, li, e, b), layer.source.experts[std::size_t(e)][b]);
+                add_piece(bank_blob(k, li, e, b), layer.source.experts[std::size_t(e)][b],
+                          tier_key_of(li, e, b));
             }
         }
         for (const auto e : experts) { bank.valid[std::size_t(e)] = 1; }
@@ -2297,7 +2453,7 @@ struct ExpertDelivery::Impl {
                     occupy(slot, li, e, false);
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
                         const auto& blob = layer.source.experts[std::size_t(e)][b];
-                        add_piece(slot_blob(slot, b), blob);
+                        add_piece(slot_blob(slot, b), blob, tier_key_of(li, e, b));
                         slot_written(slot, b, blob.bytes);
                     }
                     ++delta.admissions;
@@ -2588,6 +2744,13 @@ struct ExpertDelivery::Impl {
         for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
             stage->pending.clear();
             stage->copies.clear();
+            stage->tier_copies.clear();
+            for (const auto key : stage->tier_keys) {
+                if (const auto it = tier_directory.find(key); it != tier_directory.end()) {
+                    tier_forget(it);
+                }
+            }
+            stage->tier_keys.clear();
             stage->cursor = 0;
             stage->max_segments = 0;
         }
@@ -3189,6 +3352,11 @@ void ExpertDelivery::restore_device_backing() {
     try {
         p.each_storage([](Storage& storage) { storage.restore_backing(); });
         p.each_storage([](Storage& storage) { storage.fill(); });
+        p.tier_directory.clear();
+        p.tier_arena.clear();
+        p.tier_blobs.store(0, std::memory_order_relaxed);
+        p.tier_experts.store(0, std::memory_order_relaxed);
+        p.tier_unique.store(0, std::memory_order_relaxed);
         p.handshake->resume();
         for (auto& slot : p.slots) { std::fill(slot.written.begin(), slot.written.end(), 0); }
         p.released = false;
@@ -3211,7 +3379,11 @@ ExpertDeliveryStats ExpertDelivery::stats() const {
 }
 ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
     std::lock_guard lock(impl_->mutex);
-    return impl_->allocation;
+    auto out = impl_->allocation;
+    out.compressed_blobs   = impl_->tier_blobs.load(std::memory_order_relaxed);
+    out.compressed_experts = impl_->tier_experts.load(std::memory_order_relaxed);
+    out.compressed_unique  = impl_->tier_unique.load(std::memory_order_relaxed);
+    return out;
 }
 
 void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profile) {
@@ -3267,7 +3439,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         p.occupy(s, li, e, false);
         for (std::size_t b = 0; b < p.layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = p.layers[li].source.experts[std::size_t(e)][b];
-            p.add_piece(p.slot_blob(s, b), blob);
+            p.add_piece(p.slot_blob(s, b), blob, Impl::tier_key_of(li, e, b));
             p.slot_written(s, b, blob.bytes);
         }
         p.point_slot(li, e, s);
@@ -3381,7 +3553,8 @@ bool ExpertDelivery::preload_all() {
                 p.occupy(s, li, std::int32_t(e), false);
                 const auto& blobs = layer.source.experts[e];
                 for (std::size_t b = 0; b < blobs.size(); ++b) {
-                    p.add_piece(p.slot_blob(s, b), blobs[b]);
+                    p.add_piece(p.slot_blob(s, b), blobs[b],
+                                Impl::tier_key_of(li, std::int32_t(e), b));
                     p.slot_written(s, b, blobs[b].bytes);
                 }
                 p.point_slot(li, std::int32_t(e), s);
@@ -3421,7 +3594,24 @@ std::uint64_t ExpertDelivery::shrink_cache(std::uint64_t bytes) {
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
-    return p.shrink(bytes);
+    std::uint64_t freed = 0;
+    if (bytes && p.rans_tier.growable && p.rans_tier.growable.mapped_bytes()) {
+        // The compressed tier is a victim cache: dropping it whole costs later misses
+        // their bus copy, never correctness, and frees granules in one step.
+        freed = p.rans_tier.growable.mapped_bytes();
+        p.tier_directory.clear();
+        p.tier_arena.clear();
+        p.tier_blobs.store(0, std::memory_order_relaxed);
+        p.tier_experts.store(0, std::memory_order_relaxed);
+        p.tier_unique.store(0, std::memory_order_relaxed);
+        p.rans_tier.growable.unmap(0, p.rans_tier.growable.bytes());
+        p.rans_tier.bytes = 0;
+        p.allocation.compressed_bytes = 0;
+        std::fprintf(stderr, "expert delivery: NMR1 compressed tier dropped (%.0f MiB)\n",
+                     double(freed) / 1048576);
+        if (freed >= bytes) { return freed; }
+    }
+    return freed + p.shrink(bytes - freed);
 }
 
 std::uint64_t ExpertDelivery::grow_cache() {
@@ -3431,7 +3621,27 @@ std::uint64_t ExpertDelivery::grow_cache() {
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
-    return p.grow();
+    std::uint64_t grew = p.grow();
+    if (p.rans_tier.growable &&
+        p.rans_tier.growable.mapped_bytes() < p.tier_arena.capacity()) {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t granule = p.rans_tier.growable.granule();
+        const std::uint64_t mapped  = p.rans_tier.growable.mapped_bytes();
+        const std::uint64_t room =
+            free > p.options.keep_free_bytes
+                ? std::min(p.tier_arena.capacity() - mapped,
+                           (free - p.options.keep_free_bytes) / granule * granule)
+                : 0;
+        if (room && p.rans_tier.growable.map(mapped, room)) {
+            p.rans_tier.bytes = mapped + room;
+            p.allocation.compressed_bytes = p.rans_tier.growable.mapped_bytes();
+            grew += room;
+            std::fprintf(stderr, "expert delivery: NMR1 compressed tier %.0f MiB mapped\n",
+                         double(p.allocation.compressed_bytes) / 1048576);
+        }
+    }
+    return grew;
 }
 
 void ExpertDelivery::set_keep_free_bytes(std::uint64_t bytes) {

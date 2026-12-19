@@ -247,7 +247,9 @@ struct ExpertDeliveryMemory {
     // The compressed tier's mapped bytes and how many blobs it holds, and the NMR1 decode
     // staging arenas' bytes (in metadata_bytes as well).
     std::uint64_t compressed_bytes = 0, rans_staging_bytes = 0;
-    std::uint32_t compressed_blobs = 0;
+    // Blobs held, experts with both blobs held, and of those the experts with no host
+    // copy (the tier is their only off-NVMe home beside a device slot).
+    std::uint32_t compressed_blobs = 0, compressed_experts = 0, compressed_unique = 0;
     // Physical granules containing primed experts locked against eviction, and their slot count.
     std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).

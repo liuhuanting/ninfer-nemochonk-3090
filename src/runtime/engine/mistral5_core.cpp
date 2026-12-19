@@ -187,6 +187,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
     run.disk.cold_direct   = hybrid.expert_direct_io;
+    // The GPU decoder runs several times PCIe speed, so a compressed victim tier beside
+    // the raw cache is worth its granules; it yields them back first as the KV grows.
+    run.rans_vram_bytes    = hybrid.expert_rans ? (2048ULL << 20) : 0;
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
     run.fast_prefill       = options.fast_prefill;

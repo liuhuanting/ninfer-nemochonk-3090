@@ -565,6 +565,7 @@ struct Executor::Impl {
             // to give memory back.
             if (growing) { transport.keep_free_bytes += kKvHeadroom; }
             transport.elastic       = growing;
+            transport.rans_vram_bytes = options.rans_vram_bytes;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             transport.staging_bytes = 32ULL << 20;
@@ -1887,6 +1888,16 @@ void Executor::warm_up() {
     const auto& profile = options().profile;
     if (p.ranges.empty()) {
         p.delivery->prime(profile ? &*profile : nullptr);
+        const auto memory = p.delivery->memory();
+        std::fprintf(stderr,
+                     "Mistral 5: residency VRAM raw %u slots (%llu MiB, %u locked), "
+                     "VRAM compressed %u blobs / %u experts (%u without a host copy, "
+                     "%llu MiB)\n",
+                     memory.cache_slots + memory.lent_slots,
+                     static_cast<unsigned long long>(memory.cache_bytes >> 20),
+                     memory.locked_slots, memory.compressed_blobs,
+                     memory.compressed_experts, memory.compressed_unique,
+                     static_cast<unsigned long long>(memory.compressed_bytes >> 20));
         return;
     }
     // Each device's slice of the routing profile.
