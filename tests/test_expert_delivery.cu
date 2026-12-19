@@ -1451,7 +1451,7 @@ std::vector<unsigned char> rans_blob(int layer, int expert, int blob) {
         const std::uint32_t r = next() % 100;
         raw[at] = r < 8 ? 117 : r < 22 ? 119 : r < 62 ? 120 : r < 86 ? 121 : r < 96 ? 122 : 124;
         for (int j = 1; j <= 16; ++j) {
-            raw[at + j] = unsigned char(kNibble[next() & 31] | (kNibble[next() & 31] << 4));
+            raw[at + j] = static_cast<unsigned char>(kNibble[next() & 31] | (kNibble[next() & 31] << 4));
         }
     }
     return raw;
