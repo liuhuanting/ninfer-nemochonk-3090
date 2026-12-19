@@ -1,4 +1,5 @@
 #include "core/compressed_arena.h"
+#include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/mxfp4_rans.h"
 #include "core/mxfp4_rans_gpu.h"
