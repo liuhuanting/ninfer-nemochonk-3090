@@ -65,6 +65,7 @@ add_library(ninfer_core STATIC
   read_pool.cpp
   expert_mirror.cpp
   expert_direct.cpp
+  mxfp4_rans.cpp
   paged_kv_cache.cpp
   kv_expert_loan.cpp
   linear_attention_state.cpp
