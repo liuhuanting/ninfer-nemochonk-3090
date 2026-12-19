@@ -138,8 +138,8 @@ __global__ void __launch_bounds__(kWarps * 32)
             const std::uint32_t lo   = s ? ends[s - 1] : 0;
             x = (x >> 12) * (ends[s] - lo) + slot - lo;
             renorm(x, words, stop, error, lane);
+            const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
             if (lane < 16) {
-                const std::uint32_t high = __shfl_sync(~0u, s, lane + 16);
                 out[b * kMxfp4BlockBytes + 1 + lane] = std::uint8_t(s | (high << 4));
             }
         }
