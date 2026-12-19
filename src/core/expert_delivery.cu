@@ -2108,6 +2108,10 @@ struct ExpertDelivery::Impl {
             for (const auto e : experts) {
                 add_piece(bank_blob(k, li, e, b), layer.source.experts[std::size_t(e)][b],
                           tier_key_of(li, e, b));
+                // A bank packs blobs at their raw stride: the bytes past one are the next
+                // expert's, and the zeroes below already guard the runs that end a bank.
+                // A decode must not zero its guard here as it may in a slot.
+                pieces.back().tail = 0;
             }
         }
         for (const auto e : experts) { bank.valid[std::size_t(e)] = 1; }
