@@ -1375,9 +1375,9 @@ struct ExpertDelivery::Impl {
         pinned.reserve(pieces.size());
         for (const auto& piece : pieces) {
             if (piece.pinned) {
-                pinned.push_back({piece.target, static_cast<const std::uint8_t*>(piece.pinned),
+                pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
                                   static_cast<std::size_t>(piece.bytes),
-                                  static_cast<const std::uint8_t*>(piece.pinned_device)});
+                                  reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
             } else {
                 transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
                 pinned.clear();
@@ -1774,9 +1774,9 @@ struct ExpertDelivery::Impl {
             pinned.reserve(pieces.size());
             for (const auto& piece : pieces) {
                 if (piece.pinned) {
-                    pinned.push_back({piece.target, static_cast<const std::uint8_t*>(piece.pinned),
+                    pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
                                       static_cast<std::size_t>(piece.bytes),
-                                      static_cast<const std::uint8_t*>(piece.pinned_device)});
+                                      reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
                     delta.copied_bytes += piece.bytes;
                 }
             }
