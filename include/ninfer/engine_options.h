@@ -527,6 +527,14 @@ struct HybridExpertOptions {
     // Disk experts: NVMe reads straight into device memory (ExpertDirect).
     ExpertDirect direct = ExpertDirect::Auto;
     bool expert_direct_io = false;
+    // Mistral 5 host experts: keep pinned experts NMR1-compressed (lossless scale-
+    // conditioned MXFP4 rANS) in a variable-size host arena and decode them on the GPU
+    // into the raw slots, so more experts stay off the NVMe in the same host budget.
+    bool expert_rans = false;
+    // A directory holding one read-only compressed sidecar a artifact (keyed by artifact
+    // identity), built on first use: restarts then skip encoding and cold misses read
+    // compressed blobs from it. Empty: encode in memory at every load.
+    std::filesystem::path rans_cache;
     std::filesystem::path route_trace;
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the

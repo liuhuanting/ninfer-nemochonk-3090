@@ -129,7 +129,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                       hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
                       ceiling, options.dense_bits, options.lm_head_q6, mtp, draft_head,
                       options.enable_vision,
-                      options.embedding_residency == EmbeddingResidency::Host, device,
+                      options.embedding_residency == EmbeddingResidency::Host,
+                      hybrid.expert_rans, hybrid.rans_cache, device,
                       &options.startup_observer);
     device.synchronize();
     materialize.complete();

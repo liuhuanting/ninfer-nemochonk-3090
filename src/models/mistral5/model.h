@@ -84,7 +84,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             std::optional<std::uint64_t> expert_cache_bytes,
                             std::uint32_t max_context, std::uint32_t prefill_chunk,
                             int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
-                            bool host_embedding, DeviceContext& device,
+                            bool host_embedding, bool expert_rans,
+                            const std::filesystem::path& rans_cache, DeviceContext& device,
                             const StartupObserver* observer);
 
 } // namespace ninfer::models::mistral5

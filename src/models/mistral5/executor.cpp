@@ -632,7 +632,8 @@ struct Executor::Impl {
             if (options.sequences == 1 && options.expert_lock && ranges.empty())
                 for (auto& expert : layer.experts)
                     for (auto& blob : expert)
-                        blob.movable_pin = const_cast<void*>(blob.pinned);
+                        if (!blob.stored_bytes)
+                            blob.movable_pin = const_cast<void*>(blob.pinned);
             sources.push_back(std::move(layer));
         }
         return sources;

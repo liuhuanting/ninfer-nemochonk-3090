@@ -44,6 +44,11 @@ inline constexpr const char* kHybridExpertHelp =
     "                                which N replaces)\n"
     "  --route-trace PATH           Mistral 5: record routes and GPU activity to a new file\n"
     "  --expert-direct-io           Mistral 5: Linux direct I/O for cold expert misses\n"
+    "  --expert-rans                Mistral 5 host experts: pin them NMR1-compressed\n"
+    "                                (lossless MXFP4 rANS, GPU-decoded) in the same host\n"
+    "                                budget, so more experts stay off the NVMe\n"
+    "  --expert-rans-cache DIR      directory for the per-artifact compressed sidecar\n"
+    "                                built on first use (needs --expert-rans)\n"
     "  --expert-direct auto|on|off   disk experts on Linux: the NVMe drive writes experts\n"
     "                                straight into device memory through the kernel modules\n"
     "                                in kernel/ninfer-direct (auto, the default: when they are\n"
@@ -153,6 +158,12 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
     } else if (option == "--route-trace") {
         out.route_trace = std::string(value());
         if (out.route_trace.empty()) throw std::invalid_argument("--route-trace requires a path");
+    } else if (option == "--expert-rans") {
+        out.expert_rans = true;
+    } else if (option == "--expert-rans-cache") {
+        const std::string path(value());
+        if (path.empty()) { throw std::invalid_argument("--expert-rans-cache takes a directory"); }
+        out.rans_cache = path;
     } else if (option == "--expert-direct-io") {
         out.expert_direct_io = true;
     } else if (option == "--expert-direct") {

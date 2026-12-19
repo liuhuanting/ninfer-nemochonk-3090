@@ -25,6 +25,8 @@ void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
     for (std::size_t i = 0; i < count; ++i) { job(i); }
 }
 
+void rows(const CpuRowsCall& call, ops::GgufCpuBackend backend);
+
 // An NMR1 blob's rows, decoded one restart segment at a time into thread scratch: the
 // window holds two segments (136 KiB, L2-resident) so a row straddling their boundary
 // still reads one contiguous span, and the exact AVX2/scalar kernels run unchanged on

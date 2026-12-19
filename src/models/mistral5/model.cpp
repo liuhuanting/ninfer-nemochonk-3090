@@ -5,6 +5,7 @@
 #include "core/weight_view.h"
 #include "models/expert_pinning.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/rans_experts.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
@@ -204,7 +205,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             std::optional<std::uint64_t> expert_cache_bytes,
                             std::uint32_t max_context, std::uint32_t prefill_chunk,
                             int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
-                            bool host_embedding, DeviceContext& device,
+                            bool host_embedding, bool expert_rans,
+                            const std::filesystem::path& rans_cache, DeviceContext& device,
                             const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
@@ -530,6 +532,16 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     StoredExpertBanks stored(reader, banks,
                              {.experts = experts, .width = width, .input = latent, .gated = false});
     auto plan = std::move(binder).finish();
+    std::optional<std::uint64_t> pinning_assumed;
+    if (expert_rans && placement == ExpertResidency::Host && host_bytes) {
+        // The compressed arena refills freed space with more experts either way; keep
+        // 512 MiB unpinned so long prefills keep page-cache and anon headroom instead of
+        // swapping (Wave 1 ended its validation at 459 MiB MemAvailable).
+        constexpr std::uint64_t kRansHeadroom = 512ULL << 20;
+        *host_bytes = *host_bytes > kRansHeadroom ? *host_bytes - kRansHeadroom : 0;
+        std::fprintf(stderr, "Mistral 5: NMR1 host budget %llu MiB (512 MiB headroom held)\n",
+                     static_cast<unsigned long long>(*host_bytes >> 20));
+    }
     if (placement == ExpertResidency::Host) {
         // The device cache the pinning may assume, since it leaves those experts out of host
         // memory: what is free after the plan's device weights, less what the executor then takes
@@ -572,6 +584,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                          double(*assumed) / 1048576, double(free) / 1048576,
                          double(planned) / 1048576);
         }
+        pinning_assumed = assumed;
         // The most routed experts first across every layer, not the artifact's first banks whole.
         order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(),
                              {.profile = routing_profile, .cache_bytes = assumed});
@@ -603,6 +616,10 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
+    }
+    if (expert_rans && placement == ExpertResidency::Host && !out.banks.empty()) {
+        rans_compress_experts(reader, out.backing, out.banks, out.files, routing_profile,
+                              rans_cache, pinning_assumed);
     }
 #if defined(__linux__)
     ::malloc_trim(0);
