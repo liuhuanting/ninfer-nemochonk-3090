@@ -29,8 +29,10 @@ starts the API server. Choose the expert placement for your machine.
   before the context, workspace, image encoder and drafter.
 
 With host or disk placement, the device holds about 6.3 GiB of fixed text weights, banks for
-one or two layers' experts, and a cache sized from free memory. The 1.5 GiB token embedding then
-stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
+one or two layers' experts, and a cache sized from free memory. The host embedding stores each BF16 row independently with
+rANS exponents and literal sign and fraction bits. Loading verifies every word, and the CPU
+expands requested rows into the existing GPU workspace. The expert pinning limit gains
+the net bytes saved after staging. MTP and incompressible tables use mapped RAM; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded

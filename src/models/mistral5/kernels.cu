@@ -44,7 +44,7 @@ __device__ __forceinline__ float4 quad(const B* x, int i) {
 // in host memory (Residency::Mapped).
 __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
     const int t  = blockIdx.x;
-    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
+    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
     float4 x[kTurns];
 #pragma unroll
     for (int j = 0; j < kTurns; ++j) { x[j] = quad(row, j * 256 + threadIdx.x); }

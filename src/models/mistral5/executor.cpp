@@ -244,7 +244,31 @@ struct Executor::Impl {
         Mark() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 
         ~Mark() { (void)cudaEventDestroy(event); }
-    } forked, joined;
+    } forked, joined, rows_copied;
+    std::unique_ptr<PinnedHostBuffer> row_stage;
+
+    // The first scratch rows are dead until after embed. The graph consumes the
+    // last group here at the same VA as eager execution. Earlier groups expand
+    // directly to their final residual rows, even across a borrowed span.
+    int stage_rows(Tokens input) {
+        if (!model.rows) return 0;
+        const auto batch = std::min<std::size_t>(EmbeddingRows::batch, options.prefill_chunk);
+        int first = 0;
+        while (!input.empty()) {
+            const auto part = input.first(std::min(input.size(), batch));
+            CUDA_CHECK(ninfer::wait_for_event(rows_copied.event));
+            model.rows->gather(part, static_cast<std::uint16_t*>(row_stage->data()));
+            CUDA_CHECK(cudaMemcpyAsync(scratch.p, row_stage->data(), part.size() * hidden * 2,
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaEventRecord(rows_copied.event, stream));
+            input = input.subspan(part.size());
+            if (input.empty()) break;
+            kernels::embed(nullptr, scratch.p, static_cast<float*>(streams.p) +
+                           std::size_t(first) * 3 * hidden, int(part.size()), stream);
+            first += int(part.size());
+        }
+        return first;
+    }
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
@@ -474,6 +498,8 @@ struct Executor::Impl {
                 std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
             reserve_fixed(words, full, baseline);
         }
+        if (m.rows)
+            row_stage = std::make_unique<PinnedHostBuffer>(EmbeddingRows::batch * hidden * 2);
         reserve(tokens, span_tokens * sizeof(int));
         reserve_fixed(streams, span_tokens * span_row,
                       std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
@@ -1459,7 +1485,7 @@ struct Executor::Impl {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
-    void run(Parts parts, int n, int limit, int rows, int first) {
+    void run(Parts parts, int n, int limit, int rows, int first, int staged = 0) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -1469,7 +1495,12 @@ struct Executor::Impl {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
-        kernels::embed(ids, model.embedding, residual, n, stream);
+        if (model.rows) {
+            kernels::embed(nullptr, scratch.p, residual + std::size_t(staged) * 3 * hidden,
+                           n - staged, stream);
+        } else {
+            kernels::embed(ids, model.embedding, residual, n, stream);
+        }
         const bool image = model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
@@ -1585,7 +1616,9 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
-            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
+            const std::vector<std::int32_t> zeros(n);
+            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0,
+                stage_rows(zeros));
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
@@ -1636,12 +1669,13 @@ struct Executor::Impl {
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
+        const int staged = stage_rows(input);
+        if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || verifies) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+                int(seq.position) + n, int(rows), int(first), staged);
         }
         if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
         seq.position += std::uint32_t(input.size());
@@ -1687,7 +1721,7 @@ struct Executor::Impl {
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
-            run(Parts(parts).first(count), n, limit, n, int(row));
+            run(Parts(parts).first(count), n, limit, n, int(row), stage_rows(ids));
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }

@@ -366,7 +366,31 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
-             host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+             host_embedding ? artifact::Residency::Values : artifact::Residency::Device);
+    if (host_embedding) {
+        const auto object = table.binding.parts.front().object;
+        // MTP graphs index draft tokens generated on device. Keep their random access table.
+        if (!mtp) {
+            std::vector<std::uint16_t> raw(std::size_t(vocab) * hidden);
+            reader.read_into(reader.directory().tensor(object).offset,
+                             std::as_writable_bytes(std::span(raw)));
+            auto encoded = std::make_unique<EmbeddingRows>();
+            if (encoded->encode(raw, hidden)) {
+                out.rows = std::move(encoded);
+                out.row_pin = std::make_unique<HostMemoryRegistration>(
+                    out.rows->data(), out.rows->payload());
+                const auto size = out.rows->size();
+                const auto saved = raw.size() * 2 - size - EmbeddingRows::batch * hidden * 2;
+                if (host_bytes && *host_bytes && *host_bytes <= UINT64_MAX - saved)
+                    *host_bytes += saved;
+                std::fprintf(stderr, "Mistral 5: BF16 raw %zu compressed %zu bytes "
+                             "(%.6f -> %.6f MiB), net reclaimed %.6f MiB after staging\n",
+                             raw.size() * 2, size, double(raw.size() * 2) / 1048576,
+                             double(size) / 1048576, double(saved) / 1048576);
+            }
+        }
+        if (!out.rows) binder.require_mapped(object);
+    }
     const int head_bits = head_q6 ? 6 : 0;
     bind_dense(out.head, "output/weight", {vocab, hidden}, "head", head_bits);
     if (head_bits) {
@@ -562,11 +586,19 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         }
         matrix->scales = parent.data + parent.geometry.scale_offset;
     }
-    if (host_embedding) {
+    if (host_embedding && !out.rows) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
     out.banks = std::move(stored).resolve(reader, out.backing);
+    if (out.rows) {
+        std::size_t full = 0;
+        for (const auto& bank : out.banks)
+            for (const auto& blobs : bank.delivery.experts)
+                full += std::all_of(blobs.begin(), blobs.end(),
+                                    [](const auto& blob) { return blob.pinned != nullptr; });
+        std::fprintf(stderr, "Mistral 5: %zu complete pinned experts\n", full);
+    }
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);

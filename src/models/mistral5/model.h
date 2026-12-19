@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/device_buffer.h"
+#include "core/pinned_memory.h"
+#include "models/mistral5/embedding_rows.h"
 #include "core/weight.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
@@ -23,6 +25,8 @@ struct Model {
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
+    std::unique_ptr<EmbeddingRows> rows;
+    std::unique_ptr<HostMemoryRegistration> row_pin;
     Matrix head{};
     bool coded = false; // some matrix is (Matrix::coded)
     // Values of the largest coded matrix but the head, which a wide call decodes whole.
