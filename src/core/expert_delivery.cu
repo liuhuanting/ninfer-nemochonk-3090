@@ -465,7 +465,10 @@ struct ExpertDelivery::Impl {
         int next_upload = 0;
         std::uint64_t cursor = 0;
         std::uint32_t max_segments = 0;
-        std::vector<Mxfp4RansJob> pending;
+        // Jobs whose stored bytes are already staged (pinned, tier hits) decode as soon
+        // as they are launched; file-backed jobs wait for flush_reads to land theirs.
+        std::vector<Mxfp4RansJob> pending, pending_file;
+        std::uint32_t max_segments_file = 0;
         std::vector<StagedCopy> copies;
         std::vector<StagedCopy> tier_copies; // arena -> compressed tier retentions
         std::vector<std::uint64_t> tier_keys; // their directory keys, this flush
@@ -1661,32 +1664,48 @@ struct ExpertDelivery::Impl {
         }
     }
 
-    // Launches a stage's pending decodes on `stream`: its staged pinned copies, its
-    // descriptor upload, then the kernel, in that order.
-    void launch_decode(cudaStream_t stream, RansStage& stage) {
-        if (stage.pending.empty()) { return; }
-        transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
-        stage.copies.clear();
-        if (!stage.tier_copies.empty()) {
-            launch(stream);
-            transfer_batch(stream, stage.tier_copies, cudaMemcpyDeviceToDevice);
-            stage.tier_copies.clear();
-        }
+    // One descriptor upload + kernel for `jobs` on `stream`.
+    void decode_jobs(cudaStream_t stream, RansStage& stage,
+                     const std::vector<Mxfp4RansJob>& jobs, std::uint32_t max_segments) {
         const int u = stage.next_upload;
         stage.next_upload = 1 - u;
         CUDA_CHECK(ninfer::wait_for_event(stage.uploaded[u]));
-        std::memcpy(stage.host_jobs[u]->data(), stage.pending.data(),
-                    stage.pending.size() * sizeof(Mxfp4RansJob));
+        std::memcpy(stage.host_jobs[u]->data(), jobs.data(),
+                    jobs.size() * sizeof(Mxfp4RansJob));
         transfer(stream, stage.descriptors[u].p, stage.host_jobs[u]->data(),
-                 stage.pending.size() * sizeof(Mxfp4RansJob), cudaMemcpyHostToDevice);
+                 jobs.size() * sizeof(Mxfp4RansJob), cudaMemcpyHostToDevice);
         launch(stream);
         mxfp4_rans_decode_gpu(static_cast<const Mxfp4RansJob*>(stage.descriptors[u].p),
-                              std::uint32_t(stage.pending.size()), stage.max_segments,
+                              std::uint32_t(jobs.size()), max_segments,
                               static_cast<std::uint32_t*>(rans_error.p), stream);
         record(stage.uploaded[u], stream);
-        stage.pending.clear();
+    }
+
+    // Launches a stage's decodes on `stream`: its staged pinned copies first, then the
+    // ready jobs; with `file_ready` (the caller flushed the file reads) also the tier
+    // retentions and the file-backed jobs. Splitting the two lets RAM-backed experts
+    // decode while the host is still blocked reading file-backed ones.
+    void launch_decode(cudaStream_t stream, RansStage& stage, bool file_ready = true) {
+        transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
+        stage.copies.clear();
+        launch(stream);
+        if (!stage.pending.empty()) {
+            decode_jobs(stream, stage, stage.pending, stage.max_segments);
+            stage.pending.clear();
+            stage.max_segments = 0;
+        }
+        if (!file_ready) { return; }
+        if (!stage.tier_copies.empty()) {
+            transfer_batch(stream, stage.tier_copies, cudaMemcpyDeviceToDevice);
+            stage.tier_copies.clear();
+            launch(stream);
+        }
+        if (!stage.pending_file.empty()) {
+            decode_jobs(stream, stage, stage.pending_file, stage.max_segments_file);
+            stage.pending_file.clear();
+            stage.max_segments_file = 0;
+        }
         stage.tier_keys.clear();
-        stage.max_segments = 0;
     }
 
     // Stages one NMR1 piece: its stored bytes into the stream's arena (a pinned copy, or
@@ -1695,7 +1714,7 @@ struct ExpertDelivery::Impl {
     void stage_rans(const Piece& piece, ExpertDeliveryStats& delta, cudaStream_t stream) {
         auto& stage = rans_stage(stream);
         if (piece.tier_offset != ~0ULL) {
-            if (stage.pending.size() == kRansJobs) { launch_decode(stream, stage); }
+            if (stage.pending.size() == kRansJobs) { launch_decode(stream, stage, false); }
             stage.pending.push_back(
                 {static_cast<const std::byte*>(rans_tier.p) + piece.tier_offset,
                  piece.target, std::uint32_t(piece.stored), std::uint32_t(piece.bytes),
@@ -1705,7 +1724,8 @@ struct ExpertDelivery::Impl {
             return;
         }
         const std::uint64_t room = CompressedArena::round(piece.stored);
-        if (stage.cursor + room > kRansArenaBytes || stage.pending.size() == kRansJobs) {
+        if (stage.cursor + room > kRansArenaBytes || stage.pending.size() == kRansJobs ||
+            stage.pending_file.size() == kRansJobs) {
             flush_reads(stream);
             launch_decode(stream, stage);
             stage.cursor = 0;
@@ -1736,10 +1756,18 @@ struct ExpertDelivery::Impl {
                 }
             }
         }
-        stage.pending.push_back({at, piece.target, std::uint32_t(piece.stored),
-                                 std::uint32_t(piece.bytes), std::uint32_t(piece.tail), 0});
-        stage.max_segments = std::max(
-            stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+        if (piece.pinned) {
+            stage.pending.push_back({at, piece.target, std::uint32_t(piece.stored),
+                                     std::uint32_t(piece.bytes), std::uint32_t(piece.tail), 0});
+            stage.max_segments = std::max(
+                stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+        } else {
+            stage.pending_file.push_back({at, piece.target, std::uint32_t(piece.stored),
+                                          std::uint32_t(piece.bytes),
+                                          std::uint32_t(piece.tail), 0});
+            stage.max_segments_file = std::max(
+                stage.max_segments_file, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+        }
         stage.cursor += room;
         if (piece.tier_key != ~0ULL) {
             tier_retain(stage, piece.tier_key, at, piece.stored, !piece.pinned);
@@ -1777,12 +1805,7 @@ struct ExpertDelivery::Impl {
             delta.copied_bytes += piece.stored ? piece.stored : piece.bytes;
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
-        if (any_rans) {
-            auto& stage = rans_stage(stream);
-            transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
-            stage.copies.clear();
-            launch(stream);
-        }
+        if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
         flush_reads(stream);
         if (any_rans) { launch_decode(stream, rans_stage(stream)); }
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
@@ -1925,6 +1948,7 @@ struct ExpertDelivery::Impl {
     // experts and file bytes at a time, so the next call's service is not delayed.
     void issue_rounds(ExpertDeliveryStats& delta) {
         if (queued.empty()) { return; }
+        rans_round.cursor = 0;
         if (round_queue) { round_queue->restart_if_idle(); }
         const cudaEvent_t done = take_event();
         std::uint64_t staged = 0;
@@ -1990,7 +2014,11 @@ struct ExpertDelivery::Impl {
                     const std::uint64_t need = CompressedArena::round(blob.stored_bytes);
                     if (stage.cursor + need > kRansArenaBytes ||
                         stage.pending.size() == kRansJobs) {
-                        launch_decode(rounds, stage);
+                        if (!stage.pending_file.empty()) {
+                            throw std::logic_error(
+                                "expert delivery: NMR1 round exceeds its decode arena");
+                        }
+                        launch_decode(rounds, stage, false);
                         stage.cursor = 0;
                     }
                     auto* at = static_cast<std::byte*>(stage.arena.p) + stage.cursor;
@@ -2012,12 +2040,21 @@ struct ExpertDelivery::Impl {
                         staged += blob.stored_bytes;
                         delta.read_bytes += blob.stored_bytes;
                     }
-                    stage.pending.push_back({at, target, std::uint32_t(blob.stored_bytes),
-                                             std::uint32_t(blob.bytes),
-                                             std::uint32_t(blob.zero_tail), 0});
-                    stage.max_segments = std::max(
-                        stage.max_segments,
-                        std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                    if (blob.pinned) {
+                        stage.pending.push_back({at, target, std::uint32_t(blob.stored_bytes),
+                                                 std::uint32_t(blob.bytes),
+                                                 std::uint32_t(blob.zero_tail), 0});
+                        stage.max_segments = std::max(
+                            stage.max_segments,
+                            std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                    } else {
+                        stage.pending_file.push_back(
+                            {at, target, std::uint32_t(blob.stored_bytes),
+                             std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail), 0});
+                        stage.max_segments_file = std::max(
+                            stage.max_segments_file,
+                            std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                    }
                     stage.cursor += need;
                     tier_retain(stage, key, at, blob.stored_bytes, !blob.pinned);
                 } else if (blob.pinned) {
@@ -2053,11 +2090,7 @@ struct ExpertDelivery::Impl {
                 delta.copied_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
             }
         }
-        if (any_rans && !rans_round.copies.empty()) {
-            transfer_batch(rounds, rans_round.copies, cudaMemcpyHostToDevice);
-            rans_round.copies.clear();
-            launch(rounds);
-        }
+        if (any_rans) { launch_decode(rounds, rans_round, false); }
         if (!reads.empty() || !window_reads.empty()) {
             if (direct) {
                 direct->read(window_reads);
@@ -2758,6 +2791,8 @@ struct ExpertDelivery::Impl {
         cold_demand = false;
         for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
             stage->pending.clear();
+            stage->pending_file.clear();
+            stage->max_segments_file = 0;
             stage->copies.clear();
             stage->tier_copies.clear();
             for (const auto key : stage->tier_keys) {
