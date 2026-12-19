@@ -38,7 +38,7 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
         Mxfp4RansHeader header{};
         const std::uint8_t* key = nullptr;
         std::uint32_t key_bytes = 0;
-        std::vector<std::uint8_t> window{2 * kMxfp4SegmentBytes};
+        std::vector<std::uint8_t> window(2 * kMxfp4SegmentBytes);
     };
     thread_local Scratch scratch;
     if (scratch.key != stored || scratch.key_bytes != stored_bytes) {
