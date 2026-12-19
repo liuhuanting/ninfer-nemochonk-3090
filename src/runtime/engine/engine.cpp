@@ -365,8 +365,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (runtime::is_mistral5_artifact(options.artifact_path)) {
         // Mistral 5 Nano drafts with its MTP block while it serves one request at a time from the
-        // GPU. Experts off the device run without drafts: what a verification copies of them can
-        // cost more than its tokens save.
+        // GPU. Experts off the device draft by context lookup alone (no MTP bank is loaded):
+        // the sequence core's miss-cost gate runs those rounds only while their accepted
+        // drafts save more than the extra expert misses they route cost, measured live.
         if (options.max_concurrency == 1 && options.expert_residency == ExpertResidency::Device &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
@@ -374,6 +375,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
             if (speculative.lookup_ngram == 0) {
                 speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
             }
+        } else if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         return options;
     }

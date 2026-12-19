@@ -254,6 +254,23 @@ struct SequenceCore<Instance>::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
+    // The miss-cost gate for context-lookup rounds: EMAs of accepted drafts a round, of a
+    // plain step's seconds and delivery misses a token, of a round's extra misses, and of
+    // the file share of misses (priced by the tier's live cost ratio over a RAM miss).
+    // Lookup proposals run only while G_d = accepted * plain_seconds - extra_misses *
+    // miss_cost stays positive. Verification is untouched, so the gate trades speed only.
+    struct LookupGate {
+        bool open           = true;
+        double accepted     = 0; // accepted drafts a lookup round
+        double plain_seconds = 0; // a plain step's seconds a committed token
+        double plain_misses  = 0; // a plain step's delivery misses a committed token
+        double extra_misses  = 0; // a lookup round's misses over its tokens' plain share
+        double file_share    = 0;
+        std::uint64_t rounds = 0, plain_steps = 0, closed_steps = 0;
+    } lookup_gate;
+    static double ema(double current, double sample) {
+        return current == 0 ? sample : current + (sample - current) / 8;
+    }
     // With --adaptive-mtp, the drafter's drafts a round proposes, 1..model_drafts. Each request
     // verifies every draft its floor and budget leave: a plan that verified fewer of the drafts
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
@@ -2210,6 +2227,22 @@ struct SequenceCore<Instance>::Impl {
         // The drafter's drafts a round, and a context lookup's.
         const std::uint32_t steps        = round_drafts(decoding, model_drafts);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        // The lookup gate's view of this step: expert counters before it, and every
+        // decoding request's committed tokens, so its end can price what the step did.
+        ExpertDeliveryStats gate_before{};
+        const bool gate_sampling = lookup_drafts != 0;
+        if (gate_sampling) { gate_before = instance.executor->expert_stats(); }
+        const bool lookup_allowed = lookup_gate.open || lookup_gate.rounds < 8 ||
+                                    lookup_gate.plain_steps < 4;
+        if (!lookup_allowed) { ++lookup_gate.closed_steps; }
+        std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gate_from;
+        if (gate_sampling) {
+            for (const Slot& slot : slots) {
+                if (slot.request && slot.request->decoding) {
+                    gate_from.emplace_back(slot.request, slot.request->generated.size());
+                }
+            }
+        }
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2232,7 +2265,8 @@ struct SequenceCore<Instance>::Impl {
                 const std::uint32_t room =
                     std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
-                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                const std::uint32_t found =
+                    room != 0 && lookup_allowed ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2347,6 +2381,67 @@ struct SequenceCore<Instance>::Impl {
                 tokens += request->generated.size() > before ? request->generated.size() - before : 0;
             }
             batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
+        if (gate_sampling && step_seconds > 0) {
+            const auto gate_after = instance.executor->expert_stats();
+            std::size_t tokens    = 0;
+            std::uint64_t accepted = 0;
+            for (const auto& [request, before] : gate_from) {
+                tokens += request->generated.size() > before
+                              ? request->generated.size() - before
+                              : 0;
+            }
+            const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
+                                            [](char l) { return l != 0; }) &&
+                                !speculative.empty();
+            const double misses = double(gate_after.misses - gate_before.misses);
+            const double file   = double(gate_after.file_miss_count - gate_before.file_miss_count);
+            const double ram    = double(gate_after.ram_miss_count - gate_before.ram_miss_count);
+            if (file + ram > 0) {
+                lookup_gate.file_share = ema(lookup_gate.file_share, file / (file + ram));
+            }
+            if (looked) {
+                for (std::size_t j = 0; j < speculative.size(); ++j) {
+                    if (!looked_up[j]) { continue; }
+                    for (const auto& [request, before] : gate_from) {
+                        if (request == speculative[j] && request->generated.size() > before) {
+                            accepted += request->generated.size() - before - 1;
+                        }
+                    }
+                }
+                lookup_gate.accepted = ema(lookup_gate.accepted, double(accepted));
+                lookup_gate.extra_misses = ema(
+                    lookup_gate.extra_misses,
+                    std::max(0.0, misses - lookup_gate.plain_misses * double(tokens)));
+                ++lookup_gate.rounds;
+            } else if (!batch.empty() && speculative.empty() && tokens != 0) {
+                lookup_gate.plain_seconds =
+                    ema(lookup_gate.plain_seconds, step_seconds / double(tokens));
+                lookup_gate.plain_misses =
+                    ema(lookup_gate.plain_misses, misses / double(tokens));
+                ++lookup_gate.plain_steps;
+            }
+            if (lookup_gate.rounds >= 8 && lookup_gate.plain_steps >= 4) {
+                // A RAM miss's measured PCIe service on this class of box; a file miss
+                // costs the tier's live ratio of it.
+                constexpr double kRamMissSeconds = 260e-6;
+                const double miss_cost =
+                    kRamMissSeconds *
+                    (1 + lookup_gate.file_share * (double(gate_after.tier_cost_ratio) - 1));
+                const double gain = lookup_gate.accepted * lookup_gate.plain_seconds -
+                                    lookup_gate.extra_misses * miss_cost;
+                const bool open = lookup_gate.open ? gain > 0
+                                                   : gain > 0.25 * lookup_gate.plain_seconds;
+                if (open != lookup_gate.open) {
+                    lookup_gate.open = open;
+                    std::fprintf(stderr,
+                                 "lookup gate %s: G_d=%.3f ms (accepted %.2f, plain %.3f "
+                                 "ms/tok, extra misses %.1f, miss %.3f ms, file share %.2f)\n",
+                                 open ? "open" : "closed", gain * 1e3, lookup_gate.accepted,
+                                 lookup_gate.plain_seconds * 1e3, lookup_gate.extra_misses,
+                                 miss_cost * 1e3, lookup_gate.file_share);
+                }
+            }
         }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
