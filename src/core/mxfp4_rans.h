@@ -39,8 +39,13 @@ struct Mxfp4RansHeader {
 };
 static_assert(sizeof(Mxfp4RansHeader) == 788);
 
-// The exponent context of an E8M0 scale byte.
-[[nodiscard]] constexpr int mxfp4_context(int exponent) noexcept {
+// The exponent context of an E8M0 scale byte (shared with the GPU decoder).
+#if defined(__CUDACC__)
+#    define NINFER_MXFP4_HD __host__ __device__
+#else
+#    define NINFER_MXFP4_HD
+#endif
+[[nodiscard]] NINFER_MXFP4_HD constexpr int mxfp4_context(int exponent) noexcept {
     return exponent <= 118 ? 0 : exponent >= 122 ? 4 : exponent - 118;
 }
 
