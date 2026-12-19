@@ -537,7 +537,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             const std::uint64_t reclaim = prompt_span_reclaim(
                 out, prefill_chunk, max_context, slot, device.rank(0).device);
             const std::uint64_t kFixed =
-                (4808ULL << 20) - std::min(reclaim, 4808ULL << 20);
+                (4808ULL << 20) - std::min<std::uint64_t>(reclaim, 4808ULL << 20);
             constexpr std::uint64_t kStateBytesPerToken = 5248;
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
