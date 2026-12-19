@@ -148,6 +148,7 @@ void cpu_tests() {
         expect(mxfp4_rans_encode(odd.data(), 1000, wire.data()) == 1000 && wire == odd,
                "uncodable shape stored raw");
         auto raw = synthetic(2, 19, 0);
+        back.assign(raw.size(), 0);
         std::vector<std::uint8_t> good(raw.size());
         const std::uint32_t size =
             mxfp4_rans_encode(raw.data(), std::uint32_t(raw.size()), good.data());
