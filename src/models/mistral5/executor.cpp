@@ -564,6 +564,8 @@ struct Executor::Impl {
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             if (growing) { transport.keep_free_bytes += kKvHeadroom; }
+            transport.residents =
+                expert_residents(m.storage_stats().device_bytes(0), kv_fixed, memory.workspace_bytes);
             transport.elastic       = growing;
             transport.rans_vram_bytes = options.rans_vram_bytes;
             transport.disk          = options.disk;
@@ -592,6 +594,7 @@ struct Executor::Impl {
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
                 peer.elastic               = false; // the caches live on the first device
+                peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;

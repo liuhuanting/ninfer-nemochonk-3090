@@ -117,6 +117,9 @@ struct ExpertDeliveryOptions {
     // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
     // left it to this cache) keeps the slot: the tier never takes it as a victim.
     bool lock_primed = false;
+    // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
+    // weights, 9,216 MiB of attention caches for 393,216 positions".
+    std::string residents;
     std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -153,6 +156,12 @@ struct ExpertDeliveryOptions {
     bool device_waits = true;
     std::shared_ptr<RouteTrace> trace;
 };
+// ExpertDeliveryOptions::residents from what the owner placed on the device: its share of the
+// weights and, where the owner sizes them before the delivery, its attention caches and workspace
+// (0 leaves one out).
+[[nodiscard]] std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes = 0,
+                                           std::uint64_t workspace_bytes = 0);
+
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
