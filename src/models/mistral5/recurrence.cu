@@ -18,54 +18,91 @@ namespace {
 
 constexpr int kSegment = 64;
 
-// The raw rows before each segment of [history | x], and the last three of it: what a segment's
-// first tokens convolve with, taken before the segments overwrite x.
-template <int Dim>
-__global__ void boundary_kernel(const B* x, const B* past, B* edges, int n) {
-    const int begin = min(int(blockIdx.x) * kSegment, n), row = begin - 3 + int(blockIdx.y);
-    const auto* from =
-        reinterpret_cast<const unsigned*>(row < 0 ? past + (row + 3) * Dim : x + row * Dim);
-    auto* to = reinterpret_cast<unsigned*>(edges + (3 * blockIdx.x + blockIdx.y) * Dim);
-    for (int i = threadIdx.x; i < Dim / 2; i += blockDim.x) { to[i] = from[i]; }
+// The raw rows before each segment of [history | x], and the last three of it, for q, k and v in
+// one launch (64-token tiles, <= 3.2 MiB scratch at n=2048).
+constexpr int kQDim = 3072, kKDim = 9216, kVDim = 4608;
+constexpr int kQBlocks = kQDim / 512, kKBlocks = kKDim / 512, kVBlocks = kVDim / 512;
+
+__global__ void gdp_prep_save_kernel(Delta d, const B* past, B* edges, int n) {
+    const int bx = int(blockIdx.x), seg = int(blockIdx.y);
+    const int segments = (n + kSegment - 1) / kSegment;
+    int dim, ch0;
+    const B* x;
+    const B* p;
+    B* ebase;
+    if (bx < kQBlocks) {
+        dim = kQDim; ch0 = bx * 512; x = d.q; p = past; ebase = edges;
+    } else if (bx < kQBlocks + kKBlocks) {
+        dim = kKDim; ch0 = (bx - kQBlocks) * 512; x = d.k; p = past + 3 * kQDim;
+        ebase = edges + std::int64_t(3 * (segments + 1)) * kQDim;
+    } else {
+        dim = kVDim; ch0 = (bx - kQBlocks - kKBlocks) * 512; x = d.v;
+        p = past + 3 * (kQDim + kKDim);
+        ebase = edges + std::int64_t(3 * (segments + 1)) * (kQDim + kKDim);
+    }
+    const int begin = min(seg * kSegment, n);
+    const int pair  = (ch0 >> 1) + int(threadIdx.x);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int row = begin - 3 + j;
+        const auto* from =
+            reinterpret_cast<const unsigned*>(row < 0 ? p + (row + 3) * dim : x + std::int64_t(row) * dim);
+        reinterpret_cast<unsigned*>(ebase + std::int64_t(3 * seg + j) * dim)[pair] = from[pair];
+    }
 }
 
-// Block (c, s): 512 channels of segment s, eight tokens of raw rows read ahead of their outputs.
-template <int Dim>
-__global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, int n) {
+// Block (c, s): 512 channels of q, k or v in segment s, eight tokens read ahead of their outputs.
+__global__ void gdp_prep_tile_kernel(Delta d, Weight q_conv, Weight k_conv, Weight v_conv,
+                                     const B* edges, B* past, int n) {
+    const int bx = int(blockIdx.x), segment = int(blockIdx.y);
+    const int segments = (n + kSegment - 1) / kSegment;
+    int dim, ch0;
+    B* x;
+    Weight weights;
+    const B* ebase;
+    B* p;
+    if (bx < kQBlocks) {
+        dim = kQDim; ch0 = bx * 512; x = d.q; weights = q_conv; ebase = edges; p = past;
+    } else if (bx < kQBlocks + kKBlocks) {
+        dim = kKDim; ch0 = (bx - kQBlocks) * 512; x = d.k; weights = k_conv;
+        ebase = edges + std::int64_t(3 * (segments + 1)) * kQDim; p = past + 3 * kQDim;
+    } else {
+        dim = kVDim; ch0 = (bx - kQBlocks - kKBlocks) * 512; x = d.v; weights = v_conv;
+        ebase = edges + std::int64_t(3 * (segments + 1)) * (kQDim + kKDim);
+        p = past + 3 * (kQDim + kKDim);
+    }
     constexpr int kAhead = 8;
-    const int pair = blockIdx.x * 256 + threadIdx.x, segment = blockIdx.y;
-    if (pair >= Dim / 2) { return; }
+    const int pair  = (ch0 >> 1) + int(threadIdx.x);
     const int first = segment * kSegment, last = min(n, first + kSegment);
-    const auto* edge = reinterpret_cast<const unsigned*>(edges) + pair;
+    const auto* edge = reinterpret_cast<const unsigned*>(ebase) + pair;
     float2 w[4], u[3];
     const uint4 bits = static_cast<const uint4*>(weights)[pair]; // channel 2 pair, then 2 pair + 1
-    const float2 a = pair_of(bits.x), b = pair_of(bits.y), c = pair_of(bits.z), d = pair_of(bits.w);
-    w[0] = {a.x, c.x}, w[1] = {a.y, c.y}, w[2] = {b.x, d.x}, w[3] = {b.y, d.y};
+    const float2 a = pair_of(bits.x), b = pair_of(bits.y), c = pair_of(bits.z), e = pair_of(bits.w);
+    w[0] = {a.x, c.x}, w[1] = {a.y, c.y}, w[2] = {b.x, e.x}, w[3] = {b.y, e.y};
 #pragma unroll
-    for (int i = 0; i < 3; ++i) { u[i] = pair_of(edge[(3 * segment + i) * (Dim / 2)]); }
+    for (int i = 0; i < 3; ++i) { u[i] = pair_of(edge[(3 * segment + i) * (dim / 2)]); }
     auto* rows = reinterpret_cast<unsigned*>(x) + pair;
     for (int t = first; t < last; t += kAhead) {
         unsigned raw[kAhead];
 #pragma unroll
         for (int i = 0; i < kAhead; ++i) {
-            raw[i] = t + i < last ? rows[std::int64_t(t + i) * (Dim / 2)] : 0;
+            raw[i] = t + i < last ? rows[std::int64_t(t + i) * (dim / 2)] : 0;
         }
 #pragma unroll
         for (int i = 0; i < kAhead; ++i) {
             const float2 z = pair_of(raw[i]);
-            const float p  = w[0].x * u[0].x + w[1].x * u[1].x + w[2].x * u[2].x + w[3].x * z.x;
-            const float q  = w[0].y * u[0].y + w[1].y * u[1].y + w[2].y * u[2].y + w[3].y * z.y;
+            const float rv = w[0].x * u[0].x + w[1].x * u[1].x + w[2].x * u[2].x + w[3].x * z.x;
+            const float qv = w[0].y * u[0].y + w[1].y * u[1].y + w[2].y * u[2].y + w[3].y * z.y;
             if (t + i < last) {
-                rows[std::int64_t(t + i) * (Dim / 2)] = pack(p * sigmoid(p), q * sigmoid(q));
+                rows[std::int64_t(t + i) * (dim / 2)] = pack(rv * sigmoid(rv), qv * sigmoid(qv));
             }
             u[0] = u[1], u[1] = u[2], u[2] = z;
         }
     }
     if (last == n) {
-        const int end = (n + kSegment - 1) / kSegment;
-        auto* out     = reinterpret_cast<unsigned*>(past) + pair;
+        auto* out = reinterpret_cast<unsigned*>(p) + pair;
 #pragma unroll
-        for (int i = 0; i < 3; ++i) { out[i * (Dim / 2)] = edge[(3 * end + i) * (Dim / 2)]; }
+        for (int i = 0; i < 3; ++i) { out[i * (dim / 2)] = edge[(3 * segments + i) * (dim / 2)]; }
     }
 }
 
@@ -217,15 +254,6 @@ __global__ void __launch_bounds__(Rows* kLanes)
     for (int i = 0; i < kKeys; ++i) { own[i * kLanes] = s[i]; }
 }
 
-template <int Dim>
-B* convolve(B* x, Weight weights, B* past, B* edges, int n, cudaStream_t stream) {
-    const int segments = (n + kSegment - 1) / kSegment;
-    boundary_kernel<Dim><<<dim3(segments + 1, 3), 256, 0, stream>>>(x, past, edges, n);
-    segment_kernel<Dim>
-        <<<dim3((Dim / 2 + 255) / 256, segments), 256, 0, stream>>>(x, weights, edges, past, n);
-    return edges + std::int64_t(3 * (segments + 1)) * Dim;
-}
-
 } // namespace
 
 std::size_t span_workspace_bytes(int n) {
@@ -238,9 +266,11 @@ void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace
                  cudaStream_t stream) {
     const auto base = (reinterpret_cast<std::uintptr_t>(workspace) + 255) / 256 * 256;
     B* edges        = reinterpret_cast<B*>(base);
-    edges           = convolve<3072>(d.q, l.q_conv, conv, edges, n, stream);
-    edges           = convolve<9216>(d.k, l.k_conv, conv + 3 * 3072, edges, n, stream);
-    (void)convolve<4608>(d.v, l.v_conv, conv + 3 * (3072 + 9216), edges, n, stream);
+    const int segments = (n + kSegment - 1) / kSegment;
+    constexpr int kBlocks = kQBlocks + kKBlocks + kVBlocks;
+    gdp_prep_save_kernel<<<dim3(kBlocks, segments + 1), 256, 0, stream>>>(d, conv, edges, n);
+    gdp_prep_tile_kernel<<<dim3(kBlocks, segments), 256, 0, stream>>>(
+        d, l.q_conv, l.k_conv, l.v_conv, edges, conv, n);
     auto* records = reinterpret_cast<Record*>(base);
     record_kernel<<<(n * heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n);
     // 16 rows a block while those blocks fit on the SMs at once; 32 when they would not, which

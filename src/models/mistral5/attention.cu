@@ -400,7 +400,9 @@ __global__ void __launch_bounds__(256)
 constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
 
 // Coded rows (all but BF16) pass through registers as in index_tc_kernel: tile c + 1's keys load
-// while tile c's values multiply, and its values while its keys score.
+// while tile c's values multiply, and its values while its keys score. In FP8 mode keys and values
+// never live in shared memory at the same time, so one tile buffer serves both (45.5 -> 29.0 KiB,
+// freeing L1/SMEM capacity on sm_86).
 template <KvForm F>
 __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
@@ -410,7 +412,7 @@ __global__ void __launch_bounds__(128, 2)
     constexpr RowLayout L  = row_layout(F);
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
     __shared__ __align__(16) B queries[16][kPitch];
-    __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
+    __shared__ __align__(16) B tiles[Fp8 ? 1 : 2][kTile][kPitch]; // keys (and values in FP8), values
     __shared__ __align__(16) B probs[3][16][kProbPitch];
     __shared__ float maxima[4][16], sums[4][16];
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -476,7 +478,7 @@ __global__ void __launch_bounds__(128, 2)
             } else {
                 widen_piece<KC>(held[part][k], scale[part][k], lo, hi);
             }
-            auto* to = &tiles[part][piece / 16][16 * (piece % 16)];
+            auto* to = &tiles[0][piece / 16][16 * (piece % 16)];
             *reinterpret_cast<uint4*>(to)     = lo;
             *reinterpret_cast<uint4*>(to + 8) = hi;
         }
@@ -592,7 +594,7 @@ __global__ void __launch_bounds__(128, 2)
             for (int j = 0; j < 8; j += 2) {
                 unsigned b[4];
                 ldmatrix_x4_t(b[0], b[1], b[2], b[3],
-                              smem_addr(&tiles[1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
+                              smem_addr(&tiles[Fp8 ? 0 : 1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
                                               [64 * warp + 8 * j + 8 * (lane >> 4)]));
 #    pragma unroll
                 for (int i = 0; i < 6; ++i) {
