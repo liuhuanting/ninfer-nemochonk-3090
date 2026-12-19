@@ -40,8 +40,9 @@ constexpr std::size_t kRoundExperts = 8;
 constexpr std::size_t kCallSegments  = 4096;
 constexpr std::size_t kRoundSegments = 256;
 constexpr std::uint64_t kRoundFileBytes = 8ULL << 20;
-// A batch of the copies that bring in the next layer's bank, of which two are in flight at most.
-constexpr std::uint64_t kAheadBytes = 32ULL << 20;
+// Batches of the copies that bring in the next layer's bank: 3-deep ring of ~10 experts each.
+constexpr int kAheadRing            = 3;
+constexpr std::uint64_t kAheadBytes = 26ULL << 20;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -318,7 +319,7 @@ struct ExpertDelivery::Impl {
         std::size_t layer = 0, next = 0;
         std::vector<std::int32_t> experts;
         std::size_t issued = 0;
-        cudaEvent_t landed[2]{};
+        cudaEvent_t landed[kAheadRing]{};
         int batch = 0;
     };
     struct Deferred {
@@ -836,8 +837,8 @@ struct ExpertDelivery::Impl {
             service = std::thread([this] { run(); });
         } catch (...) {
             for (auto event : copied) { if (event) { cudaEventDestroy(event); } }
-            for (auto event :
-                 {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
+            for (auto event : ahead.landed) { if (event) { cudaEventDestroy(event); } }
+            for (auto event : {round_staged, copies_begun, copies_done}) {
                 if (event) { cudaEventDestroy(event); }
             }
             cudaStreamDestroy(copies);
@@ -865,8 +866,8 @@ struct ExpertDelivery::Impl {
             }
         }
         for (auto event : spare_events) { cudaEventDestroy(event); }
-        for (auto event :
-             {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
+        for (auto event : ahead.landed) { cudaEventDestroy(event); }
+        for (auto event : {round_staged, copies_begun, copies_done}) {
             cudaEventDestroy(event);
         }
         for (auto stream : {copies, rounds, ahead_copies}) { cudaStreamDestroy(stream); }
@@ -2135,7 +2136,7 @@ struct ExpertDelivery::Impl {
             fill_bank(ahead.bank, ahead.layer, batch);
             flush_pieces(delta, ahead_copies);
             record(landed, ahead_copies);
-            ahead.batch = 1 - ahead.batch;
+            ahead.batch = (ahead.batch + 1) % kAheadRing;
             ++ahead.issued;
             first       = false;
         }
@@ -2154,9 +2155,10 @@ struct ExpertDelivery::Impl {
     void leave_ahead(ExpertDeliveryStats& delta) {
         if (ahead.bank < 0) { return; }
         // Query newest first: a completed batch implies all earlier ones landed.
-        auto landed = ahead.issued;
-        for (int i = 0; i < 2 && landed; ++i) {
-            const auto status = cudaEventQuery(ahead.landed[(1 - ahead.batch) ^ i]);
+        auto landed      = ahead.issued;
+        const int newest = (ahead.batch + kAheadRing - 1) % kAheadRing;
+        for (int i = 0; i < kAheadRing && landed; ++i) {
+            const auto status = cudaEventQuery(ahead.landed[(newest + kAheadRing - i) % kAheadRing]);
             if (status != cudaErrorNotReady) {
                 CUDA_CHECK(status);
                 break;
@@ -2170,7 +2172,7 @@ struct ExpertDelivery::Impl {
             ++delta.ahead_needed;
         }
         ahead.bank = -1;
-        CUDA_CHECK(cudaStreamWaitEvent(copies, ahead.landed[1 - ahead.batch], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(copies, ahead.landed[newest], 0));
     }
 
     void add(const ExpertDeliveryStats& d) {
