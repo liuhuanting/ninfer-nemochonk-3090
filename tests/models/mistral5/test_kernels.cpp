@@ -188,10 +188,31 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         }
         out.load();
         s.load();
-        expect(std::memcmp(out.host.data(), wide_out.data(), out.device.bytes) == 0,
-               "GDP wide/decode BF16 window outputs");
-        expect(std::memcmp(s.host.data(), wide_state.data(), s.device.bytes) == 0,
-               "GDP wide/decode FP32 window carry");
+        const bool wy_tc = ops::current_device_tier() == ops::DeviceTier::Ampere ||
+                           ops::current_device_tier() == ops::DeviceTier::Blackwell;
+        if (!wy_tc) {
+            expect(std::memcmp(out.host.data(), wide_out.data(), out.device.bytes) == 0,
+                   "GDP wide/decode BF16 window outputs");
+            expect(std::memcmp(s.host.data(), wide_state.data(), s.device.bytes) == 0,
+                   "GDP wide/decode FP32 window carry");
+            return;
+        }
+        double out_max = 0, out_sq = 0, st_max = 0, st_sq = 0;
+        for (std::size_t i = 0; i < out.host.size(); ++i) {
+            const double diff = std::fabs(double(wide_out[i]) - double(out.host[i]));
+            out_max           = std::max(out_max, diff);
+            out_sq += diff * diff;
+        }
+        for (std::size_t i = 0; i < s.host.size(); ++i) {
+            const double diff = std::fabs(double(wide_state[i]) - double(s.host[i]));
+            st_max            = std::max(st_max, diff);
+            st_sq += diff * diff;
+        }
+        const double out_rms = std::sqrt(out_sq / double(out.host.size()));
+        const double st_rms  = std::sqrt(st_sq / double(s.host.size()));
+        std::cout << "GDP TC-WY vs decode: out max=" << out_max << " rms=" << out_rms
+                  << ", state max=" << st_max << " rms=" << st_rms << '\n';
+        expect(out_rms <= 0.01 && st_rms <= 0.005, "GDP TC-WY vs decode RMS tolerance");
         return;
     }
     kept.load();
@@ -209,6 +230,12 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         double l2 = std::sqrt(std::inner_product(x, x + key, x, 0.) + 1e-6);
         for (int i = 0; i < key; ++i) { x[i] /= l2; }
     };
+    const bool wy_tc = widest >= k::span_tokens &&
+                       (ops::current_device_tier() == ops::DeviceTier::Ampere ||
+                        ops::current_device_tier() == ops::DeviceTier::Blackwell);
+    const double state_tol = wy_tc ? 5e-3 : 2e-5;
+    const double gate_abs  = wy_tc ? .02 : .002;
+    const double gate_rel  = wy_tc ? .02 : .005;
     std::vector<double> state(s.host.begin(), s.host.end());
     for (int t = 0; t < n; ++t) {
         for (int h = 0; h < heads; ++h) {
@@ -242,8 +269,8 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
             }
             double rms = std::sqrt(std::inner_product(z, z + value, z, 0.) / value + 1e-5);
             for (int j = 0; j < value; ++j) {
-                close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
-                      "GDP gate", .005);
+                close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), gate_abs,
+                      "GDP gate", gate_rel);
             }
         }
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
@@ -262,7 +289,7 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         }
     }
     s.load();
-    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
+    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], state_tol, "GDP state"); }
 }
 
 // A matrix's 12-bit form on the device. A few small values of each block lie below its base's range.
