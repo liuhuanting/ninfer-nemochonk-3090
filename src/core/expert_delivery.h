@@ -41,6 +41,13 @@ struct ExpertBlob {
     // Immutable file address retained while a movable pin owns this payload.
     std::vector<ExpertExtent> origin;
     void* movable_pin = nullptr;
+    // NMR1-compressed payload (core/mxfp4_rans.h): `bytes` raw bytes stored in this many
+    // bytes at `pinned` (a host compressed arena) or in `extents` (a sidecar file), decoded
+    // on the device into the raw slot a copy would have filled. Zero: stored verbatim.
+    std::uint64_t stored_bytes = 0;
+    // The stored size of the `origin` payload in the same sense (0: the origin is raw), so
+    // an idle pin exchange can hand an arena expert back to its file source exactly.
+    std::uint64_t origin_stored = 0;
 };
 struct ExpertAlias {
     std::size_t blob = 0;
@@ -67,6 +74,9 @@ public:
         std::span<const std::int32_t> experts; // the CPU's experts, each listed once
         // blobs[i][b]: blob b of experts[i] in host memory (a disk expert's read for this call).
         std::span<const std::vector<const std::byte*>> blobs;
+        // rans[i][b]: the NMR1 stored size of blobs[i][b] when it holds a compressed payload
+        // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`.
+        std::span<const std::vector<std::uint32_t>> rans;
         std::span<const std::int32_t> ids; // every pair's expert, as begin() received them
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
@@ -117,6 +127,11 @@ struct ExpertDeliveryOptions {
     // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
     // and the next wide call takes its bank back.
     bool lend_banks = true;
+    // A secondary device tier of NMR1-compressed experts beside the raw cache, at most this
+    // many bytes of it: misses it holds decode on the device instead of crossing the bus.
+    // Its entries are never a sole copy, and shrink_cache gives its memory back first.
+    // Zero (default): no compressed tier.
+    std::uint64_t rans_vram_bytes = 0;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
     // can give slots back to memory that grows (shrink_cache) and take them again (grow_cache).
@@ -229,6 +244,10 @@ struct ExpertDeliveryStats {
 }
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
+    // The compressed tier's mapped bytes and how many blobs it holds, and the NMR1 decode
+    // staging arenas' bytes (in metadata_bytes as well).
+    std::uint64_t compressed_bytes = 0, rans_staging_bytes = 0;
+    std::uint32_t compressed_blobs = 0;
     // Physical granules containing primed experts locked against eviction, and their slot count.
     std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).

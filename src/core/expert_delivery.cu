@@ -14,8 +14,11 @@
 #include "core/file_read_pool.h"
 #include "core/file_read_queue.h"
 #include "core/growable_region.h"
+#include "core/compressed_arena.h"
 #include "core/mapped_host_copy.h"
 #include "core/memcpy_batch.h"
+#include "core/mxfp4_rans.h"
+#include "core/mxfp4_rans_gpu.h"
 #include "core/pinned_memory.h"
 #include "core/stream_copy.h"
 #include "core/vmm.h"
@@ -29,6 +32,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -48,6 +52,10 @@ constexpr std::uint64_t kRoundFileBytes = 8ULL << 20;
 // Batches of the copies that bring in the next layer's bank: 3-deep ring of ~10 experts each.
 constexpr int kAheadRing            = 3;
 constexpr std::uint64_t kAheadBytes = 26ULL << 20;
+// NMR1 decode staging a copy stream: compressed bytes in flight between decode launches,
+// and the most jobs one launch decodes.
+constexpr std::uint64_t kRansArenaBytes = 32ULL << 20;
+constexpr std::size_t kRansJobs = 2048;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -343,6 +351,8 @@ struct ExpertDelivery::Impl {
         std::uintptr_t region = 0;
         std::vector<ExpertExtent> extents;
         std::uint64_t bytes = 0;
+        std::uint64_t stored = 0; // NMR1 stored bytes of `bytes` raw bytes; 0: verbatim
+        std::uint64_t tail = 0;   // the blob's zero tail, for the decoder's guard
     };
 
     RankContext rank;
@@ -442,6 +452,31 @@ struct ExpertDelivery::Impl {
     std::unique_ptr<DirectExpertWindow> direct;
     std::unique_ptr<FileReadQueue> cold_queue;
     bool cold_demand = false, cold_reported = false;
+    // NMR1 decode staging, one per copy stream: compressed bytes land in the arena, then
+    // one kernel decodes the pending jobs into their raw targets. Descriptor uploads
+    // alternate two pinned/device pairs, waited like the table uploads.
+    struct RansStage {
+        Storage arena, descriptors[2];
+        std::unique_ptr<PinnedHostBuffer> host_jobs[2];
+        cudaEvent_t uploaded[2]{};
+        int next_upload = 0;
+        std::uint64_t cursor = 0;
+        std::uint32_t max_segments = 0;
+        std::vector<Mxfp4RansJob> pending;
+        std::vector<StagedCopy> copies;
+    };
+    bool any_rans = false;
+    RansStage rans_call, rans_round, rans_ahead;
+    Storage rans_error;
+    // Host compressed arenas by pinned region, adopted over the blobs' load layout so an
+    // idle exchange can move residency between a locked expert and a hot arena one.
+    struct HostArena {
+        CompressedArena arena{0};
+        std::byte* base = nullptr;
+        std::int64_t device_delta = 0;
+        bool has_device_alias = false;
+    };
+    std::map<std::uintptr_t, HostArena> host_arenas;
     std::vector<DirectRead> direct_reads;
     std::uint64_t round_window = 0;
     std::atomic<bool> stopping{false};
@@ -454,6 +489,45 @@ struct ExpertDelivery::Impl {
     ExpertDeliveryMemory allocation;
     bool released = false;
     bool all_resident = false;
+
+    // Adopts the load layout of the pinned NMR1 blobs as one arena a pinned region, so
+    // idle exchanges can allocate and free their runs exactly.
+    void build_host_arenas() {
+        struct Span { std::byte* at; std::uint64_t stored; };
+        std::map<std::uintptr_t, std::vector<Span>> by_region;
+        std::map<std::uintptr_t, const ExpertBlob*> sample;
+        for (const auto& layer : layers) {
+            for (const auto& expert : layer.source.experts) {
+                for (const auto& blob : expert) {
+                    if (!blob.stored_bytes || !blob.pinned) { continue; }
+                    auto* at = const_cast<std::byte*>(
+                        static_cast<const std::byte*>(blob.pinned));
+                    by_region[blob.pinned_region].push_back({at, blob.stored_bytes});
+                    sample[blob.pinned_region] = &blob;
+                }
+            }
+        }
+        for (auto& [region, spans] : by_region) {
+            std::sort(spans.begin(), spans.end(),
+                      [](const Span& a, const Span& b) { return a.at < b.at; });
+            std::byte* base = spans.front().at;
+            std::uint64_t end = 0;
+            for (const auto& span : spans) {
+                end = std::max(end, std::uint64_t(span.at - base) +
+                                        CompressedArena::round(span.stored));
+            }
+            HostArena host{CompressedArena(end), base, 0, false};
+            if (const auto* blob = sample[region]; blob->pinned_device) {
+                host.has_device_alias = true;
+                host.device_delta = static_cast<const std::byte*>(blob->pinned_device) -
+                                    static_cast<const std::byte*>(blob->pinned);
+            }
+            for (const auto& span : spans) {
+                host.arena.reserve(std::uint64_t(span.at - base), span.stored);
+            }
+            host_arenas.emplace(region, std::move(host));
+        }
+    }
 
     [[nodiscard]] bool can_preload_all() const noexcept {
         if (options.elastic || released || pools.empty()) { return false; }
@@ -518,15 +592,22 @@ struct ExpertDelivery::Impl {
                     if (!blob.bytes || (blob.pinned != nullptr) == !blob.extents.empty()) {
                         throw std::invalid_argument("expert delivery: choose pinned bytes or extents");
                     }
+                    if (blob.stored_bytes && (blob.stored_bytes >= blob.bytes ||
+                                              !mxfp4_rans_codable(blob.bytes))) {
+                        throw std::invalid_argument("expert delivery: bad NMR1 stored size");
+                    }
+                    any_rans |= blob.stored_bytes != 0;
+                    const std::uint64_t stored =
+                        blob.stored_bytes ? blob.stored_bytes : blob.bytes;
                     std::uint64_t extent_bytes = 0;
                     for (const auto& extent : blob.extents) {
                         if (extent.file >= paths.size() || !extent.bytes ||
-                            extent.bytes > blob.bytes - std::min(blob.bytes, extent_bytes)) {
+                            extent.bytes > stored - std::min(stored, extent_bytes)) {
                             throw std::invalid_argument("expert delivery: invalid file extent");
                         }
                         extent_bytes += extent.bytes;
                     }
-                    if (!blob.pinned && extent_bytes != blob.bytes) {
+                    if (!blob.pinned && extent_bytes != stored) {
                         throw std::invalid_argument("expert delivery: extents do not cover blob");
                     }
                     if (blob.zero_tail > std::numeric_limits<std::uint64_t>::max() - blob.bytes) {
@@ -666,9 +747,13 @@ struct ExpertDelivery::Impl {
                 checked_add(half_bytes, kDirectBlock - 1) / kDirectBlock * kDirectBlock;
             round_window = checked_add(std::max(kRoundFileBytes, largest_cover), kDirectBlock - 1) /
                            kDirectBlock * kDirectBlock;
-            direct =
-                open_direct_window(options.disk, rank.device, all,
-                                   checked_add(2 * direct_half, round_window), "expert delivery");
+            // NMR1 blobs decode from staging, never from the direct window.
+            if (!any_rans) {
+                direct =
+                    open_direct_window(options.disk, rank.device, all,
+                                       checked_add(2 * direct_half, round_window),
+                                       "expert delivery");
+            }
 #if defined(__linux__)
             if (!direct && options.disk.cold_direct) {
                 cold_queue = FileReadQueue::open(all, true, 8);
@@ -744,6 +829,32 @@ struct ExpertDelivery::Impl {
         std::memset(host_ranges->data(), 0, host_ranges->size());
         allocation.metadata_bytes += lent_ranges.backing_bytes();
         allocation.pinned_bytes += host_ranges->size();
+        if (any_rans) {
+            const auto make_stage = [&](RansStage& stage) {
+                stage.arena = Storage(kRansArenaBytes, rank.device, options.suspendable);
+                stage.arena.fill();
+                allocation.metadata_bytes += stage.arena.backing_bytes();
+                allocation.rans_staging_bytes += stage.arena.backing_bytes();
+                for (int u = 0; u < 2; ++u) {
+                    stage.descriptors[u] = Storage(kRansJobs * sizeof(Mxfp4RansJob),
+                                                   rank.device, options.suspendable);
+                    stage.host_jobs[u] = std::make_unique<PinnedHostBuffer>(
+                        kRansJobs * sizeof(Mxfp4RansJob));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&stage.uploaded[u],
+                                                        cudaEventDisableTiming));
+                    allocation.metadata_bytes += stage.descriptors[u].backing_bytes();
+                    allocation.pinned_bytes += stage.host_jobs[u]->size();
+                }
+                stage.pending.reserve(kRansJobs);
+            };
+            make_stage(rans_call);
+            make_stage(rans_round);
+            make_stage(rans_ahead);
+            rans_error = Storage(4, rank.device, options.suspendable);
+            rans_error.fill();
+            allocation.metadata_bytes += rans_error.backing_bytes();
+            build_host_arenas();
+        }
         const std::uint64_t remaining = available();
         // Automatic slots may use only whole physical granules inside the remaining budget.
         // An explicit request must preserve the same reserve, including VMM rounding.
@@ -897,6 +1008,11 @@ struct ExpertDelivery::Impl {
         if (service.joinable()) { service.join(); }
         for (auto stream : {copies, rounds, ahead_copies}) { ninfer::wait_for_stream(stream); }
         for (auto event : copied) { cudaEventDestroy(event); }
+        for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
+            for (auto event : stage->uploaded) {
+                if (event) { cudaEventDestroy(event); }
+            }
+        }
         for (auto& layer : layers) {
             for (auto event : layer.uploaded) { if (event) { cudaEventDestroy(event); } }
         }
@@ -1002,6 +1118,13 @@ struct ExpertDelivery::Impl {
         }
         for (auto& bank : banks) { function(bank); }
         for (auto& layer : layers) { function(layer.tables); }
+        if (rans_error.bytes) { function(rans_error); }
+        for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
+            if (stage->arena.bytes) { function(stage->arena); }
+            for (auto& d : stage->descriptors) {
+                if (d.bytes) { function(d); }
+            }
+        }
     }
 
     [[nodiscard]] std::byte* slot_base(std::int32_t slot) const {
@@ -1266,7 +1389,7 @@ struct ExpertDelivery::Impl {
     // Queue a host-to-device copy, extending the previous piece when both its source and its
     // target continue it.
     void add_piece(std::byte* target, const ExpertBlob& blob) {
-        if (!pieces.empty()) {
+        if (!pieces.empty() && !blob.stored_bytes && !pieces.back().stored) {
             auto& last = pieces.back();
             const bool target_follows = last.target + last.bytes == target;
             if (target_follows && blob.pinned && last.pinned && blob.pinned_region != 0 &&
@@ -1297,6 +1420,8 @@ struct ExpertDelivery::Impl {
         piece.region = blob.pinned_region;
         piece.extents = blob.extents;
         piece.bytes = blob.bytes;
+        piece.stored = blob.stored_bytes;
+        piece.tail = blob.zero_tail;
         pieces.push_back(std::move(piece));
     }
 
@@ -1422,11 +1547,96 @@ struct ExpertDelivery::Impl {
         }
     }
 
+    RansStage& rans_stage(cudaStream_t stream) {
+        return stream == copies ? rans_call : stream == rounds ? rans_round : rans_ahead;
+    }
+
+    // Launches a stage's pending decodes on `stream`: its staged pinned copies, its
+    // descriptor upload, then the kernel, in that order.
+    void launch_decode(cudaStream_t stream, RansStage& stage) {
+        if (stage.pending.empty()) { return; }
+        transfer_batch(stream, stage.copies, cudaMemcpyHostToDevice);
+        stage.copies.clear();
+        const int u = stage.next_upload;
+        stage.next_upload = 1 - u;
+        CUDA_CHECK(ninfer::wait_for_event(stage.uploaded[u]));
+        std::memcpy(stage.host_jobs[u]->data(), stage.pending.data(),
+                    stage.pending.size() * sizeof(Mxfp4RansJob));
+        transfer(stream, stage.descriptors[u].p, stage.host_jobs[u]->data(),
+                 stage.pending.size() * sizeof(Mxfp4RansJob), cudaMemcpyHostToDevice);
+        launch(stream);
+        mxfp4_rans_decode_gpu(static_cast<const Mxfp4RansJob*>(stage.descriptors[u].p),
+                              std::uint32_t(stage.pending.size()), stage.max_segments,
+                              static_cast<std::uint32_t*>(rans_error.p), stream);
+        record(stage.uploaded[u], stream);
+        stage.pending.clear();
+        stage.max_segments = 0;
+    }
+
+    // Stages one NMR1 piece: its stored bytes into the stream's arena (a pinned copy, or
+    // file reads through the staging halves like stage()), and a decode job to its target.
+    // A full arena decodes what it holds first; same-stream order makes the reuse safe.
+    void stage_rans(const Piece& piece, ExpertDeliveryStats& delta, cudaStream_t stream) {
+        auto& stage = rans_stage(stream);
+        const std::uint64_t room = CompressedArena::round(piece.stored);
+        if (stage.cursor + room > kRansArenaBytes || stage.pending.size() == kRansJobs) {
+            flush_reads(stream);
+            launch_decode(stream, stage);
+            stage.cursor = 0;
+        }
+        auto* at = static_cast<std::byte*>(stage.arena.p) + stage.cursor;
+        if (piece.pinned) {
+            stage.copies.push_back(
+                {at, reinterpret_cast<const std::uint8_t*>(piece.pinned),
+                 std::size_t(piece.stored),
+                 reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
+        } else {
+            std::uint64_t destination = 0;
+            for (const auto& extent : piece.extents) {
+                std::uint64_t within = 0;
+                while (within < extent.bytes) {
+                    if (staging_cursor == half_bytes) { flush_reads(stream); }
+                    auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
+                                   half * half_bytes + staging_cursor;
+                    const auto bytes =
+                        std::min(extent.bytes - within, half_bytes - staging_cursor);
+                    batch_reads.push_back({extent.file, extent.offset + within,
+                                           {buffer, std::size_t(bytes)}});
+                    batch_copies.push_back({at + destination, buffer, std::size_t(bytes)});
+                    staging_cursor += bytes;
+                    destination += bytes;
+                    within += bytes;
+                    delta.read_bytes += bytes;
+                }
+            }
+        }
+        stage.pending.push_back({at, piece.target, std::uint32_t(piece.stored),
+                                 std::uint32_t(piece.bytes), std::uint32_t(piece.tail), 0});
+        stage.max_segments = std::max(
+            stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+        stage.cursor += room;
+    }
+
+    // After a stream's decodes have finished: a malformed stream anywhere since the last
+    // check is fatal here rather than a wrong expert later.
+    void check_rans() {
+        if (!any_rans) { return; }
+        std::uint32_t error = 0;
+        CUDA_CHECK(ninfer::copy_and_wait(&error, rans_error.p, 4, cudaMemcpyDeviceToHost));
+        if (error) {
+            const std::uint32_t zero = 0;
+            CUDA_CHECK(ninfer::copy_and_wait(rans_error.p, &zero, 4, cudaMemcpyHostToDevice));
+            throw std::runtime_error("expert delivery: malformed NMR1 stream");
+        }
+    }
+
     void flush_pieces(ExpertDeliveryStats& delta, cudaStream_t stream) {
         std::vector<StagedCopy> pinned;
         pinned.reserve(pieces.size());
         for (const auto& piece : pieces) {
-            if (piece.pinned) {
+            if (piece.stored) {
+                stage_rans(piece, delta, stream);
+            } else if (piece.pinned) {
                 pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
                                   static_cast<std::size_t>(piece.bytes),
                                   reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
@@ -1435,10 +1645,11 @@ struct ExpertDelivery::Impl {
                 pinned.clear();
                 stage(piece, delta, stream);
             }
-            delta.copied_bytes += piece.bytes;
+            delta.copied_bytes += piece.stored ? piece.stored : piece.bytes;
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
         flush_reads(stream);
+        if (any_rans) { launch_decode(stream, rans_stage(stream)); }
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
         launch(stream); // the CPU's products and file reads that follow overlap the copies
         pieces.clear();
@@ -1597,7 +1808,7 @@ struct ExpertDelivery::Impl {
             for (const auto& blob : expert) {
                 if (blob.pinned) { continue; }
                 if (!direct) {
-                    file_bytes += blob.bytes;
+                    file_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
                     continue;
                 }
                 for (const auto& extent : blob.extents) {
@@ -1614,7 +1825,41 @@ struct ExpertDelivery::Impl {
             for (std::size_t b = 0; b < expert.size(); ++b) {
                 const auto& blob = expert[b];
                 std::byte* target = slot_blob(d.slot, b);
-                if (blob.pinned) {
+                if (blob.stored_bytes) {
+                    auto& stage = rans_round;
+                    const std::uint64_t need = CompressedArena::round(blob.stored_bytes);
+                    if (stage.cursor + need > kRansArenaBytes ||
+                        stage.pending.size() == kRansJobs) {
+                        launch_decode(rounds, stage);
+                        stage.cursor = 0;
+                    }
+                    auto* at = static_cast<std::byte*>(stage.arena.p) + stage.cursor;
+                    if (blob.pinned) {
+                        stage.copies.push_back(
+                            {at, reinterpret_cast<const std::uint8_t*>(blob.pinned),
+                             std::size_t(blob.stored_bytes),
+                             reinterpret_cast<const std::uint8_t*>(device_source(blob))});
+                    } else {
+                        std::uint64_t off = 0;
+                        for (const auto& extent : blob.extents) {
+                            reads.push_back({extent.file, extent.offset,
+                                             {staging + staged + off,
+                                              std::size_t(extent.bytes)}});
+                            off += extent.bytes;
+                        }
+                        staged_copies.push_back(
+                            {at, staging + staged, std::size_t(blob.stored_bytes)});
+                        staged += blob.stored_bytes;
+                        delta.read_bytes += blob.stored_bytes;
+                    }
+                    stage.pending.push_back({at, target, std::uint32_t(blob.stored_bytes),
+                                             std::uint32_t(blob.bytes),
+                                             std::uint32_t(blob.zero_tail), 0});
+                    stage.max_segments = std::max(
+                        stage.max_segments,
+                        std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                    stage.cursor += need;
+                } else if (blob.pinned) {
                     transfer(rounds, target, blob.pinned, device_source(blob), blob.bytes,
                              cudaMemcpyHostToDevice);
                 } else if (direct) {
@@ -1644,7 +1889,7 @@ struct ExpertDelivery::Impl {
                 auto& written = slots[std::size_t(d.slot)].written[b];
                 if (written > blob.bytes) { zero(rounds, target + blob.bytes, written - blob.bytes); }
                 written = blob.bytes;
-                delta.copied_bytes += blob.bytes;
+                delta.copied_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
             }
         }
         if (!reads.empty() || !window_reads.empty()) {
@@ -1657,6 +1902,7 @@ struct ExpertDelivery::Impl {
                            direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
             record(round_staged, rounds);
         }
+        if (any_rans) { launch_decode(rounds, rans_round); }
         record(done, rounds);
         for (std::size_t i = 0; i < issued; ++i) {
             auto d = queued[i];
@@ -1789,17 +2035,21 @@ struct ExpertDelivery::Impl {
         }
         const auto& layer = layers[li];
         std::vector<std::vector<const std::byte*>> blobs(cpu.size());
+        std::vector<std::vector<std::uint32_t>> rans(cpu.size());
         std::vector<FileRead> reads;
         std::uint64_t file_bytes = 0;
         for (const auto e : cpu) {
             for (const auto& blob : layer.source.experts[std::size_t(e)]) {
-                file_bytes += blob.pinned ? 0 : blob.bytes;
+                file_bytes += blob.pinned
+                                  ? 0
+                                  : (blob.stored_bytes ? blob.stored_bytes : blob.bytes);
             }
         }
         cpu_bytes.resize(std::size_t(file_bytes));
         std::uint64_t at = 0;
         for (std::size_t i = 0; i < cpu.size(); ++i) {
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
+                rans[i].push_back(std::uint32_t(blob.stored_bytes));
                 if (blob.pinned) {
                     blobs[i].push_back(static_cast<const std::byte*>(blob.pinned));
                     continue;
@@ -1815,12 +2065,14 @@ struct ExpertDelivery::Impl {
         }
         double read_us = 0;
         std::uint64_t dma_disk_bytes = 0;
+        const bool rans_pieces = std::any_of(pieces.begin(), pieces.end(),
+                                             [](const Piece& piece) { return piece.stored != 0; });
         if (!direct && !reads.empty()) {
             for (const auto& piece : pieces) {
                 if (!piece.pinned) { dma_disk_bytes += piece.bytes; }
             }
         }
-        if (!direct && !reads.empty() && dma_disk_bytes <= half_bytes) {
+        if (!direct && !reads.empty() && dma_disk_bytes <= half_bytes && !rans_pieces) {
             if (timed) { record(copies_begun, copies); }
             std::vector<StagedCopy> pinned;
             pinned.reserve(pieces.size());
@@ -1888,6 +2140,7 @@ struct ExpertDelivery::Impl {
         work.layer    = li;
         work.experts  = cpu;
         work.blobs    = blobs;
+        work.rans     = rans;
         work.ids      = {ids, pairs};
         work.inputs   = static_cast<const std::byte*>(host_inputs->data());
         work.products = static_cast<std::byte*>(host_products->data());
@@ -2132,6 +2385,7 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: waiting for the call's copies",
              "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
+        check_rans();
         if (timed) {
             float milliseconds = 0;
             CUDA_CHECK(cudaEventElapsedTime(&milliseconds, copies_begun, copies_done));
@@ -2331,6 +2585,12 @@ struct ExpertDelivery::Impl {
 
     void discard_transfers() {
         cold_demand = false;
+        for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
+            stage->pending.clear();
+            stage->copies.clear();
+            stage->cursor = 0;
+            stage->max_segments = 0;
+        }
         batch_reads.clear();
         direct_reads.clear();
         batch_copies.clear();
@@ -2428,6 +2688,7 @@ struct ExpertDelivery::Impl {
         for (auto stream : {copies, rounds, ahead_copies}) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
         }
+        check_rans();
     }
 
     // An elastic cache, quiesced and locked: gives back at least `bytes` of whole granules, or
@@ -2672,7 +2933,7 @@ std::size_t ExpertDelivery::idle_rebalance() {
     // candidate in VRAM. Both slots stay at their original addresses. Never
     // relabel a queued, lent, or still landing copy as a permanent lock.
     using Choice = std::tuple<double, std::size_t, int>;
-    std::vector<Choice> cold, hot;
+    std::vector<Choice> cold, hot, hot_rans;
     for (std::size_t l = 0; l < p.layers.size(); ++l) {
         auto& layer = p.layers[l];
         for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
@@ -2687,9 +2948,14 @@ std::size_t ExpertDelivery::idle_rebalance() {
                 if (std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
                         return !b.pinned && !b.extents.empty();
                     })) cold.emplace_back(recent, l, int(e));
-            } else if (recent >= 4 && std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
-                           return b.movable_pin && !b.origin.empty();
+            } else if (recent >= 4 &&
+                       std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
+                           return !b.stored_bytes && b.movable_pin && !b.origin.empty();
                        })) hot.emplace_back(-recent, l, int(e));
+            else if (recent >= 4 &&
+                     std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
+                         return b.stored_bytes && b.pinned;
+                     })) hot_rans.emplace_back(-recent, l, int(e));
         }
     }
     std::sort(cold.begin(), cold.end());
@@ -2722,6 +2988,123 @@ std::size_t ExpertDelivery::idle_rebalance() {
         p.tier->backing(c, out, false);
         p.tier->set(h, in, ExpertTier::State::Pending);
         p.tier->set(c, out, ExpertTier::State::Held);
+        ++done;
+    }
+    // Compressed candidates take the lock without any device payload motion: the victim's
+    // stored bytes move into the host arena (read from its sidecar extents, or encoded from
+    // its raw file bytes), the candidate's arena runs are freed and its blobs point at
+    // their file origin again. Both experts keep their device slots and exact bytes; the
+    // file (or sidecar) always retains a copy, so no placement is ever a sole copy.
+    std::sort(hot_rans.begin(), hot_rans.end());
+    std::vector<std::uint8_t> hold_raw, hold_wire;
+    for (const auto& [negative, h, in] : hot_rans) {
+        if (done == 32 || done + p.swaps_done == 64 || next_cold == cold.size()) break;
+        const auto [score, c, out] = cold[next_cold];
+        if (-negative < 1.25 * score + 8) break;
+        auto& src = p.layers[h];
+        auto& dst = p.layers[c];
+        if (src.pool != dst.pool) continue;
+        auto& a = src.source.experts[in];
+        auto& b = dst.source.experts[out];
+        if (a.size() != b.size()) continue;
+        struct Placement {
+            std::uintptr_t region = 0;
+            std::uint64_t offset = 0, stored = 0;
+            std::vector<std::uint8_t> bytes;
+        };
+        std::vector<Placement> placed;
+        bool ok = true;
+        // Free the candidate's runs first (bookkeeping only; its bytes stay in place until
+        // the victim's are published, and a failure below re-reserves them untouched).
+        for (const auto& blob : a) {
+            auto& host = p.host_arenas.at(blob.pinned_region);
+            host.arena.free(
+                std::uint64_t(static_cast<const std::byte*>(blob.pinned) - host.base),
+                blob.stored_bytes);
+        }
+        for (const auto& blob : b) {
+            Placement place;
+            if (blob.stored_bytes) {
+                place.stored = blob.stored_bytes;
+                place.bytes.resize(blob.stored_bytes);
+            } else {
+                hold_raw.resize(blob.bytes);
+                hold_wire.resize(blob.bytes);
+            }
+            std::vector<FileRead> reads;
+            std::uint64_t at = 0;
+            auto* target = blob.stored_bytes ? place.bytes.data() : hold_raw.data();
+            for (const auto& extent : blob.extents) {
+                reads.push_back({extent.file, extent.offset,
+                                 {target + at, std::size_t(extent.bytes)}});
+                at += extent.bytes;
+            }
+            try {
+                p.files->read(reads);
+            } catch (...) {
+                ok = false;
+                break;
+            }
+            if (!blob.stored_bytes) {
+                place.stored = mxfp4_rans_encode(hold_raw.data(),
+                                                 std::uint32_t(blob.bytes),
+                                                 hold_wire.data());
+                if (place.stored == blob.bytes) { ok = false; break; }
+                place.bytes.assign(hold_wire.begin(), hold_wire.begin() + place.stored);
+            }
+            bool fit = false;
+            for (auto& [region, host] : p.host_arenas) {
+                if (const auto offset = host.arena.allocate(place.stored)) {
+                    place.region = region;
+                    place.offset = *offset;
+                    fit = true;
+                    break;
+                }
+            }
+            if (!fit) { ok = false; break; }
+            placed.push_back(std::move(place));
+        }
+        if (!ok) {
+            for (const auto& place : placed) {
+                p.host_arenas.at(place.region).arena.free(place.offset, place.stored);
+            }
+            for (const auto& blob : a) {
+                auto& host = p.host_arenas.at(blob.pinned_region);
+                host.arena.reserve(
+                    std::uint64_t(static_cast<const std::byte*>(blob.pinned) - host.base),
+                    blob.stored_bytes);
+            }
+            continue;
+        }
+        for (std::size_t j = 0; j < b.size(); ++j) {
+            auto& host = p.host_arenas.at(placed[j].region);
+            std::byte* at = host.base + placed[j].offset;
+            std::memcpy(at, placed[j].bytes.data(), placed[j].stored);
+            auto& blob = b[j];
+            blob.origin = blob.extents;
+            blob.origin_stored = blob.stored_bytes;
+            blob.extents.clear();
+            blob.pinned = at;
+            blob.pinned_device = host.has_device_alias ? at + host.device_delta : nullptr;
+            blob.pinned_region = placed[j].region;
+            blob.stored_bytes = placed[j].stored;
+            blob.movable_pin = nullptr;
+        }
+        for (auto& blob : a) {
+            blob.extents = blob.origin;
+            blob.stored_bytes = blob.origin_stored;
+            blob.origin.clear();
+            blob.origin_stored = 0;
+            blob.pinned = nullptr;
+            blob.pinned_device = nullptr;
+            blob.pinned_region = 0;
+            blob.movable_pin = nullptr;
+        }
+        p.tier->backing(h, in, true);
+        p.tier->backing(c, out, false);
+        p.tier->set(h, in, ExpertTier::State::Pending);
+        p.tier->set(c, out, ExpertTier::State::Held);
+        ++next_cold;
         ++done;
     }
     p.swaps_done += done;

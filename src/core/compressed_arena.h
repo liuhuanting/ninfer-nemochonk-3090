@@ -45,6 +45,28 @@ public:
         return at;
     }
 
+    // Marks an exact run used without choosing it (an arena adopted over an existing
+    // layout). The run must lie inside one free run.
+    void reserve(std::uint64_t offset, std::uint64_t bytes) {
+        const std::uint64_t size = round(bytes);
+        if (size == 0 || offset % kUnit != 0 || offset + size > capacity_) {
+            throw std::invalid_argument("compressed arena: reserve outside the arena");
+        }
+        auto it = free_.upper_bound(offset);
+        if (it == free_.begin()) {
+            throw std::invalid_argument("compressed arena: reserve of a used run");
+        }
+        --it;
+        const std::uint64_t begin = it->first, end = begin + it->second;
+        if (offset < begin || offset + size > end) {
+            throw std::invalid_argument("compressed arena: reserve of a used run");
+        }
+        free_.erase(it);
+        if (offset > begin) { free_.emplace(begin, offset - begin); }
+        if (offset + size < end) { free_.emplace(offset + size, end - offset - size); }
+        used_ += size;
+    }
+
     // Gives back a run allocate() handed out (`bytes` as passed there), coalescing with any
     // free neighbours. A run outside the arena or overlapping a free one is a caller bug.
     void free(std::uint64_t offset, std::uint64_t bytes) {

@@ -2,6 +2,7 @@
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
+#include "core/mxfp4_rans.h"
 #include "models/mistral5/activation.h"
 #include "models/mistral5/cpu_rows.h"
 #include "models/mistral5/model.h"
@@ -22,6 +23,64 @@ template <class Job>
 void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
     if (pool) { return pool->run(count, job); }
     for (std::size_t i = 0; i < count; ++i) { job(i); }
+}
+
+// An NMR1 blob's rows, decoded one restart segment at a time into thread scratch: the
+// window holds two segments (136 KiB, L2-resident) so a row straddling their boundary
+// still reads one contiguous span, and the exact AVX2/scalar kernels run unchanged on
+// each window's whole rows. No decoded byte ever round-trips through DDR.
+void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
+               std::uint32_t stored_bytes, ops::GgufCpuBackend backend) {
+    struct Scratch {
+        Mxfp4RansTables tables;
+        Mxfp4RansHeader header{};
+        const std::uint8_t* key = nullptr;
+        std::uint32_t key_bytes = 0;
+        std::vector<std::uint8_t> window{2 * kMxfp4SegmentBytes};
+    };
+    thread_local Scratch scratch;
+    if (scratch.key != stored || scratch.key_bytes != stored_bytes) {
+        const auto header = mxfp4_rans_header(stored, stored_bytes);
+        if (!header || !scratch.tables.build(*header)) {
+            throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
+        }
+        scratch.header = *header;
+        scratch.key = stored;
+        scratch.key_bytes = stored_bytes;
+    }
+    const auto& header = scratch.header;
+    const std::uint32_t blocks_per_row = std::uint32_t(call.k / 32);
+    const std::uint32_t segments = header.blocks / kMxfp4Restart;
+    std::uint8_t* window = scratch.window.data();
+    const auto decode = [&](std::uint32_t segment, std::uint8_t* at) {
+        if (!scratch.tables.decode_segment(stored, header, segment, at)) {
+            throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 segment");
+        }
+    };
+    std::uint32_t segment = std::uint32_t(call.begin) * blocks_per_row / kMxfp4Restart;
+    decode(segment, window);
+    bool second = segment + 1 < segments;
+    if (second) { decode(segment + 1, window + kMxfp4SegmentBytes); }
+    for (int begin = call.begin; begin < call.end;) {
+        const std::uint32_t window_first = segment * kMxfp4Restart;
+        const std::uint32_t window_blocks =
+            std::min(kMxfp4Restart * (second ? 2 : 1), header.blocks - window_first);
+        const std::uint32_t last_row = (window_first + window_blocks) / blocks_per_row;
+        const int end = std::min(call.end, std::max(begin + 1, int(last_row)));
+        CpuRowsCall sub = call;
+        sub.weights = window + (std::uint32_t(begin) * blocks_per_row - window_first) *
+                                    kMxfp4BlockBytes;
+        sub.begin = 0;
+        sub.end = end - begin;
+        for (int c = 0; c < call.columns; ++c) { sub.out[c] = call.out[c] + begin; }
+        rows(sub, backend);
+        begin = end;
+        if (begin >= call.end) { break; }
+        ++segment;
+        std::memmove(window, window + kMxfp4SegmentBytes, kMxfp4SegmentBytes);
+        second = segment + 1 < segments;
+        if (second) { decode(segment + 1, window + kMxfp4SegmentBytes); }
+    }
 }
 
 void rows(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
@@ -94,8 +153,16 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         for (int p = 0; p < pairs; ++p) {
             if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
             if (!open || groups_.back().size == kCpuColumns) {
+                const auto rans_of = [&](std::size_t b) {
+                    return work.rans.size() == work.blobs.size() &&
+                                   work.rans[i].size() > b
+                               ? work.rans[i][b]
+                               : 0;
+                };
                 groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
                                    reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]),
+                                   rans_of(0),
+                                   rans_of(1),
                                    {},
                                    0,
                                    columns});
@@ -124,7 +191,11 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                                             : middle_.data() + (g.at + c) * width;
                 call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
             }
-            rows(call, backend_);
+            if (const std::uint32_t stored = up ? g.up_rans : g.down_rans) {
+                rows_rans(call, up ? g.up : g.down, stored, backend_);
+            } else {
+                rows(call, backend_);
+            }
             if (up) { return; }
             for (int c = 0; c < g.size; ++c) {
                 auto* to = reinterpret_cast<std::uint16_t*>(work.products) +
