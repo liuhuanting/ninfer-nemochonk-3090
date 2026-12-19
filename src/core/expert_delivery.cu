@@ -11,6 +11,7 @@
 #include "core/expert_mirror.h"
 #include "core/expert_split.h"
 #include "core/file_read_pool.h"
+#include "core/file_read_queue.h"
 #include "core/growable_region.h"
 #include "core/mapped_host_copy.h"
 #include "core/memcpy_batch.h"
@@ -438,6 +439,8 @@ struct ExpertDelivery::Impl {
     // Direct reads (core/expert_direct.h): the window holds the two staging halves, then the round
     // area of round_window bytes; a batch's reads go to direct_reads instead of batch_reads.
     std::unique_ptr<DirectExpertWindow> direct;
+    std::unique_ptr<FileReadQueue> cold_queue;
+    bool cold_demand = false, cold_reported = false;
     std::vector<DirectRead> direct_reads;
     std::uint64_t round_window = 0;
     std::atomic<bool> stopping{false};
@@ -665,6 +668,13 @@ struct ExpertDelivery::Impl {
             direct =
                 open_direct_window(options.disk, rank.device, all,
                                    checked_add(2 * direct_half, round_window), "expert delivery");
+#if defined(__linux__)
+            if (!direct && options.disk.cold_direct) {
+                cold_queue = FileReadQueue::open(all, true, 8);
+                if (!cold_queue)
+                    std::fprintf(stderr, "cold experts: direct queue unavailable, using pread\n");
+            }
+#endif
             if (direct) {
                 half_bytes = direct_half;
                 allocation.metadata_bytes += direct->bytes();
@@ -1295,6 +1305,28 @@ struct ExpertDelivery::Impl {
                 if (expert_mirror_copy(read.offset) == 1) { read.file += artifact_files; }
             }
             reads = striped_reads;
+        }
+        if (cold_queue && cold_demand && !reads.empty() &&
+            std::all_of(reads.begin(), reads.end(), [](const auto& r) {
+                return !(r.offset % 512) && !(r.destination.size() % 512);
+            })) {
+            std::vector<QueuedFileRead> batch;
+            for (const auto& r : reads) batch.push_back({r.file, r.offset, r.destination, true});
+            try {
+                cold_queue->read(batch);
+            } catch (const DirectReadUnsupported&) {
+                cold_queue.reset(); // the queue has drained; reread the entire batch
+                std::fprintf(stderr, "cold experts: direct read unsupported, using pread\n");
+            }
+            if (cold_queue) {
+                if (!cold_reported) {
+                    std::fprintf(stderr, "cold experts: %s O_DIRECT read succeeded\n",
+                                 cold_queue->backend());
+                    cold_reported = true;
+                }
+                if (landed) for (std::size_t i = 0; i < reads.size(); ++i) landed(i);
+                return;
+            }
         }
         files->read(reads, landed);
     }
@@ -2071,11 +2103,13 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
              "CPU share");
+        cold_demand = !wide && !prompting;
         if (layer.cpu && host_flag) {
             compute_cpu(li, cpu, request.width, needed, delta, issue, learn, timed);
         } else {
             issue();
         }
+        cold_demand = false;
         step("serving, copies by kernel: uploading the call's tables",
              "serving, copies by the copy engine: uploading the call's tables");
         if (ranges_dirty) {
@@ -2269,6 +2303,7 @@ struct ExpertDelivery::Impl {
     }
 
     void discard_transfers() {
+        cold_demand = false;
         batch_reads.clear();
         direct_reads.clear();
         batch_copies.clear();

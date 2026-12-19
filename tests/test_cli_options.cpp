@@ -374,9 +374,10 @@ int run_tests() {
     for (const auto* share : {"0", "0.25", "1"}) {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
-            "--expert-cpu-threads", "8", "--expert-cache-adaptive",
+            "--expert-cpu-threads", "8", "--expert-cache-adaptive", "--expert-direct-io",
             "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json"});
         failures += check(hybrid.hybrid_experts.dma_share == std::stof(share) &&
+            hybrid.hybrid_experts.expert_direct_io &&
             hybrid.hybrid_experts.cpu_threads == 8 && hybrid.hybrid_experts.adaptive_cache &&
             hybrid.hybrid_experts.routing_profile == "routes.json" &&
             hybrid.hybrid_experts.record_profile == "recorded.json",

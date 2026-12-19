@@ -42,6 +42,7 @@ inline constexpr const char* kHybridExpertHelp =
     "                                (default: as many as the host can pin; on Windows and\n"
     "                                WSL2 within the GPU's shared memory budget less 4 GiB,\n"
     "                                which N replaces)\n"
+    "  --expert-direct-io           Mistral 5: Linux direct I/O for cold expert misses\n"
     "  --expert-direct auto|on|off   disk experts on Linux: the NVMe drive writes experts\n"
     "                                straight into device memory through the kernel modules\n"
     "                                in kernel/ninfer-direct (auto, the default: when they are\n"
@@ -148,6 +149,8 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-host-mib takes a whole number of MiB");
         }
         out.host_bytes = mib << 20;
+    } else if (option == "--expert-direct-io") {
+        out.expert_direct_io = true;
     } else if (option == "--expert-direct") {
         const std::string_view mode(value());
         if (mode == "auto") {

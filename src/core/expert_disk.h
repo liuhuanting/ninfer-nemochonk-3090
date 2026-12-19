@@ -14,6 +14,7 @@ struct ExpertDiskReads {
     ExpertDirect direct = ExpertDirect::Auto;
     // Tests: with ExpertDirect::On, the direct path's host window (DirectExpertWindow::open).
     bool host_window = false;
+    bool cold_direct = false;
 };
 
 } // namespace ninfer
