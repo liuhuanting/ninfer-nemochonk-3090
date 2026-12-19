@@ -1186,13 +1186,17 @@ struct Executor::Impl {
         a.form     = KvForm::Bf16;
         a.round_kv = false;
         a.k        = projected;
-        a.v      = a.k + n * 256;
-        linear(l.k, tmp, a.k, 256, hidden, n);
-        linear(l.v, tmp, a.v, 256, hidden, n);
+        a.v        = a.k + n * 256;
         if (options.max_context > index_top) {
             a.idx_k = a.v + n * 256;
-            linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
+            const std::array<kernels::Projection, 3> kv_parts{
+                {{l.k, a.k, 256, false}, {l.v, a.v, 256, false}, {l.idx_k, a.idx_k, 128, false}}};
+            linears(kv_parts, tmp, hidden, n);
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
+        } else {
+            const std::array<kernels::Projection, 2> kv_parts{
+                {{l.k, a.k, 256, false}, {l.v, a.v, 256, false}}};
+            linears(kv_parts, tmp, hidden, n);
         }
         kernels::draft_cache(a, layer_cache(seq, l.state), at, n, stream);
     }
