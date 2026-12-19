@@ -74,13 +74,14 @@ public:
         std::span<const std::int32_t> experts; // the CPU's experts, each listed once
         // blobs[i][b]: blob b of experts[i] in host memory (a disk expert's read for this call).
         std::span<const std::vector<const std::byte*>> blobs;
-        // rans[i][b]: the NMR1 stored size of blobs[i][b] when it holds a compressed payload
-        // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`.
-        std::span<const std::vector<std::uint32_t>> rans;
         std::span<const std::int32_t> ids; // every pair's expert, as begin() received them
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
+        // rans[i][b]: the NMR1 stored size of blobs[i][b] when it holds a compressed payload
+        // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`;
+        // empty when the delivery has no compressed experts.
+        std::span<const std::vector<std::uint32_t>> rans;
     };
 
     struct Done {
