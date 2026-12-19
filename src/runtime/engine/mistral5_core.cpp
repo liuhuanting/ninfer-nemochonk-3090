@@ -1,4 +1,5 @@
 #include "runtime/engine/mistral5_core.h"
+#include "core/route_trace.h"
 
 #include "core/startup.h"
 #include "models/expert_profile.h"
@@ -162,6 +163,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
+    if (!hybrid.route_trace.empty()) {
+        if (options.max_concurrency != 1 || device.size() != 1 ||
+            options.expert_residency == ExpertResidency::Device)
+            throw std::invalid_argument("--route-trace needs one sequence, one GPU and offloaded experts");
+        run.trace = std::make_shared<RouteTrace>(hybrid.route_trace);
+    }
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.image_cells   = cells;

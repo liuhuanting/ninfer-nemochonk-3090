@@ -1,5 +1,6 @@
 #include "core/expert_delivery.h"
 #include "core/expert_pin_exchange.h"
+#include "core/route_trace.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/cuda_host_handshake.h"
@@ -845,6 +846,10 @@ struct ExpertDelivery::Impl {
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
             pool = std::make_unique<CpuSpinPool>(
                 options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true);
+        }
+        if (options.trace && !host_ids) {
+            host_ids = std::make_unique<PinnedHostBuffer>(std::size_t(options.pair_capacity) * 4);
+            CUDA_CHECK(cudaHostGetDevicePointer(&host_ids_mapped, host_ids->data(), 0));
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));
@@ -2140,6 +2145,21 @@ struct ExpertDelivery::Impl {
                           1e6 * delta.service_seconds / double(delta.misses));
         }
         delta.tier_cost_ratio = tier->ratio();
+        if (options.trace && options.top_k == 10) {
+            const auto* ids = static_cast<const int*>(host_ids->data());
+            for (unsigned i = 0; i + 10 <= request.width; i += 10) {
+                unsigned hits = 0, file = 0;
+                for (unsigned j = 0; j < 10; ++j) {
+                    const int e = ids[i + j];
+                    if (e < 0 || e >= experts) throw std::runtime_error("invalid trace id");
+                    if (needed[e] & kHit) hits |= 1u << j;
+                    if (on_file(layer.source.experts[e])) file |= 1u << j;
+                }
+                options.trace->route(std::uint32_t(li), allocation.cache_slots + allocation.lent_slots,
+                                     {ids + i, 10}, hits, file,
+                                     std::uint64_t(delta.service_seconds * 1e9), delta.tier_cost_ratio);
+            }
+        }
         add(delta);
     }
 
@@ -2572,6 +2592,11 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         }
         call.products = p.products.p;
         call.cpu = static_cast<const std::int32_t*>(p.cpu_flag.p);
+    }
+    if (!cpu && p.options.trace) {
+        copies.source[0] = reinterpret_cast<const std::byte*>(ids);
+        copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);
+        copies.bytes[0] = pairs * 4;
     }
     split_routes<<<1, 1024, std::size_t(experts) * 4, stream>>>(
         ids, pairs, experts, static_cast<const void* const*>(layer.tables.p), low,

@@ -527,6 +527,7 @@ struct HybridExpertOptions {
     // Disk experts: NVMe reads straight into device memory (ExpertDirect).
     ExpertDirect direct = ExpertDirect::Auto;
     bool expert_direct_io = false;
+    std::filesystem::path route_trace;
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
     // pinned ones, else the artifact's order. Unset (default): as many as fit the host's available

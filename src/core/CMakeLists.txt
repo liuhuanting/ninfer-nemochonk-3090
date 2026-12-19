@@ -51,6 +51,7 @@ add_library(ninfer_core STATIC
   cpu_spin_pool.cpp
   expert_split.cpp
   expert_tier.cpp
+  route_trace.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp
   host_kv_arena.cpp

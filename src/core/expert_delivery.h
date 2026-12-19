@@ -18,6 +18,7 @@
 namespace ninfer {
 
 struct RankContext;
+class RouteTrace;
 
 // A blob is copied without decoding or repacking. File extents concatenate in order.
 struct ExpertExtent {
@@ -134,6 +135,7 @@ struct ExpertDeliveryOptions {
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
+    std::shared_ptr<RouteTrace> trace;
 };
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;

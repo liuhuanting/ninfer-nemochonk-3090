@@ -5,6 +5,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/route_trace.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
@@ -292,6 +293,8 @@ struct SequenceCore<Instance>::Impl {
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
+    RouteTrace* trace = nullptr;
+    bool trace_prompt = false;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
 
@@ -337,6 +340,8 @@ struct SequenceCore<Instance>::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        if constexpr (requires { instance.executor->options().trace.get(); })
+            trace = instance.executor->options().trace.get();
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -679,7 +684,12 @@ struct SequenceCore<Instance>::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
+                if (trace) {
+                    trace_prompt = false;
+                    trace->begin();
+                }
                 worked = step();
+                if (trace) trace->end(trace_prompt, !any_active());
                 if constexpr (requires { instance.executor->idle_rebalance(); }) {
                     if (worked && !any_active()) instance.executor->idle_rebalance();
                 }
@@ -1161,6 +1171,7 @@ struct SequenceCore<Instance>::Impl {
             try {
                 if constexpr (requires { instance.executor->prompt_phase(true); })
                     instance.executor->prompt_phase(true);
+                if (trace) trace_prompt = true;
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
@@ -2687,6 +2698,7 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
             r.speculative.rounds += 1;
+            if (trace) trace->draft(draft_extents[j], std::uint32_t(drafts_n));
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (looked_up[j] != 0) {

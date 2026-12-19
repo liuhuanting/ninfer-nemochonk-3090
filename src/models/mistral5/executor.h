@@ -35,6 +35,7 @@ struct Options {
     // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
     bool fast_prefill{};
+    std::shared_ptr<RouteTrace> trace;
 };
 
 struct Memory {

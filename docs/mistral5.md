@@ -38,6 +38,16 @@ experts a decode step misses in the cache while CPU threads compute the others f
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
+The adaptive tier prices misses by the moving mean of RAM, file and CPU service. `/stats`
+separates demand file bytes from background reads and reports miss counts by backing.
+For a single sequence, the final prompt chunk seeds decode. With `--expert-lock`,
+an idle exchange can move up to 32 locks (64 per load) to hotter verified duplicates.
+`--expert-direct-io` opts cold demand reads into Linux io_uring and O_DIRECT; unsupported
+reads fall back to buffered pread. `--route-trace PATH` creates an exclusive, bounded
+1 GiB binary trace of route IDs, hits, backing, service times, draft decisions, process
+faults and CUPTI intervals (Linux CUDA 13.3, one GPU, one sequence, host or disk experts).
+Moving the file between requests closes the capture at the next request.
+
 With offloaded experts, automatic cache sizing and CUDA virtual memory, the executor
 reserves the full `--max-context` range and maps the pages needed through the current
 256-position tile. The expert cache lends memory back as sequences grow, including with MTP. Pipeline

@@ -554,6 +554,7 @@ struct Executor::Impl {
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * selected;
             transport.top_k         = selected;
+            transport.trace         = options.trace;
             // Nano's cache halves its counts every four decode passes where the other families keep
             // 95% of them, so a reply's routes displace a long prompt's sooner (upstream PR #1020).
             transport.tier.decay    = 0.5F;
