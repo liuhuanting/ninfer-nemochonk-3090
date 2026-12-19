@@ -65,6 +65,66 @@ struct Caches {
     std::uint32_t backed = 0; // positions backed in every layer
 };
 
+// A fixed-VA workspace whose ordinary chunk/decode prefix stays backed. A wide prompt maps only
+// the span tail it needs, then returns those granules to the elastic expert cache. The reservation
+// and every pointer captured in a CUDA Graph stay unchanged throughout.
+struct FixedWorkspace {
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0;     // logical capacity
+    std::size_t baseline = 0;  // logical bytes every ordinary chunk needs
+    std::size_t resident = 0;  // physical prefix backed at rest, granule-aligned
+
+    void reset(std::size_t logical, std::size_t ordinary, int device) {
+        bytes = logical;
+        baseline = ordinary;
+        resident = 0;
+        p = nullptr;
+        if (!bytes) {
+            region = GrowableRegion();
+            return;
+        }
+        region = GrowableRegion(bytes, {.device = device});
+        p = region.data();
+        const std::size_t granule = region.granule();
+        resident = std::min(region.bytes(), (baseline + granule - 1) / granule * granule);
+        if (resident && !region.map(0, resident)) {
+            throw DeviceMemoryExhausted("Mistral 5 Nano: cannot back the fixed workspace prefix");
+        }
+    }
+
+    std::size_t end_for(std::size_t required) const {
+        if (!region) { return 0; }
+        const std::size_t granule = region.granule();
+        const std::size_t logical = std::max(required, baseline);
+        return std::min(region.bytes(), (logical + granule - 1) / granule * granule);
+    }
+
+    std::size_t borrow_bytes(std::size_t required) const {
+        return end_for(required) - resident;
+    }
+
+    bool borrow(std::size_t required) {
+        const std::size_t end = end_for(required);
+        return end == resident || region.map(resident, end - resident);
+    }
+
+    void map_all() {
+        if (region && resident < region.bytes() &&
+            !region.map(resident, region.bytes() - resident)) {
+            throw DeviceMemoryExhausted("Mistral 5 Nano: cannot back the prompt workspace");
+        }
+    }
+
+    void release() {
+        if (region && resident < region.bytes()) {
+            region.unmap(resident, region.bytes() - resident);
+        }
+    }
+
+    std::size_t reclaimable() const { return region ? region.bytes() - resident : 0; }
+};
+
 struct Sequence {
     std::uint32_t position{};
     std::vector<std::int32_t> proposed;
@@ -112,7 +172,8 @@ struct Executor::Impl {
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
-    DeviceBuffer words;
+    FixedWorkspace words;
+    std::size_t words_active = 0; // logical bytes available to the current call's decoded cache
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
@@ -137,7 +198,8 @@ struct Executor::Impl {
         void* p           = nullptr;
         std::size_t bytes = 0;
     };
-    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, streams, indices;
+    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, indices;
+    FixedWorkspace streams;
     DeviceBuffer weights, branch, routing;
     BufferView scratch, scores, top, router;
     int index_rows = 0;
@@ -196,6 +258,7 @@ struct Executor::Impl {
     // (coded_span()). Every chunk computes the bits it would alone.
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
+    bool span_borrow                           = false;
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
     // takes the one after its last kept token. With many sequences it keeps only the state before
     // the call (`replays`), and the kept tokens run again.
@@ -271,6 +334,11 @@ struct Executor::Impl {
         const std::size_t n    = options.prefill_chunk;
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
+            memory.workspace_bytes += bytes;
+        };
+        auto reserve_fixed     = [&](FixedWorkspace& block, std::size_t bytes,
+                                 std::size_t baseline) {
+            block.reset(bytes, baseline, device.rank(0).device);
             memory.workspace_bytes += bytes;
         };
         reserve(handle_workspace, 8U << 20);
@@ -387,15 +455,44 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         if (options.expert_parallel) { plan_ranges(); }
-        span_tokens = plan_span();
+        const std::uint64_t slot = growing ? expert_slot() : 0;
+        const std::uint64_t planned_reclaim = prompt_span_reclaim(
+            model, options.prefill_chunk, options.max_context, slot, device.rank(0).device);
+        span_borrow = growing && planned_reclaim != 0;
+        span_tokens = span_borrow
+                          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                options.max_context,
+                                prompt_span_chunks * std::uint64_t(options.prefill_chunk)))
+                          : plan_span();
         if (m.coded) {
             const std::int64_t band =
                 m.head.encoded() ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
-            reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
+            const std::size_t baseline =
+                std::size_t(std::max(m.coded_values, band)) * sizeof(B);
+            const std::size_t full =
+                std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
+            reserve_fixed(words, full, baseline);
         }
         reserve(tokens, span_tokens * sizeof(int));
-        reserve(streams, span_tokens * span_row);
+        reserve_fixed(streams, span_tokens * span_row,
+                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
+        const std::uint64_t reclaim = streams.reclaimable() + words.reclaimable();
+        if (span_borrow && reclaim != planned_reclaim) {
+            throw std::logic_error("Mistral 5 Nano: prompt-span reclaim differs from its pinning plan");
+        }
+        if (span_borrow) {
+            words_active = words.baseline;
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span fixed-VA borrow %llu bytes (%.0f MiB; "
+                         "streams %zu, words %zu)\n",
+                         static_cast<unsigned long long>(reclaim), double(reclaim) / 1048576,
+                         streams.reclaimable(), words.reclaimable());
+        } else {
+            streams.map_all();
+            words.map_all();
+            words_active = words.bytes;
+        }
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * selected * sizeof(int));
@@ -579,6 +676,63 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
+    // Map a wide span's fixed-VA tails after its KV rows are backed. The locked profile experts
+    // and the KV already backed must both fit beside the borrow; otherwise ordinary chunks run
+    // from the permanently resident prefix without changing their arithmetic.
+    bool borrow_span(std::uint32_t n) {
+        if (!span_borrow) { return true; }
+        const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
+        const std::size_t word_bytes = words.borrow_bytes(words.bytes);
+        const std::uint64_t borrow = stream_bytes + word_bytes;
+        const auto memory = delivery->memory();
+        const std::uint64_t backed = kv_backed.load(std::memory_order_relaxed);
+        const std::uint64_t available = memory.cache_bytes > memory.locked_bytes
+                                            ? memory.cache_bytes - memory.locked_bytes
+                                            : 0;
+        if (backed > available || borrow > available - backed) {
+            words_active = words.baseline;
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span borrow refused at %u tokens (KV %llu + "
+                         "borrow %llu > cache %llu - locked %llu); using chunks\n",
+                         n, static_cast<unsigned long long>(backed),
+                         static_cast<unsigned long long>(borrow),
+                         static_cast<unsigned long long>(memory.cache_bytes),
+                         static_cast<unsigned long long>(memory.locked_bytes));
+            return false;
+        }
+        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::uint64_t need = borrow + keep;
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        while (free < need) {
+            const auto freed = delivery->shrink_cache(
+                std::max<std::uint64_t>(need - free, 64ULL << 20));
+            if (!freed) { break; }
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        }
+        if (!streams.borrow(std::size_t(n) * span_row) || !words.borrow(words.bytes)) {
+            streams.release();
+            words.release();
+            words_active = words.baseline;
+            (void)cudaGetLastError();
+            delivery->grow_cache();
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
+                         n);
+            return false;
+        }
+        words_active = words.bytes;
+        return true;
+    }
+
+    void give_back_span() {
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        streams.release();
+        words.release();
+        words_active = words.baseline;
+        delivery->grow_cache();
+    }
+
     // An expert's bytes in a device slot.
     std::uint64_t expert_slot() const {
         std::uint64_t slot = 0;
@@ -684,19 +838,7 @@ struct Executor::Impl {
     }
 
     // The most values of one layer's coded matrices.
-    std::int64_t layer_values() const {
-        std::int64_t most = 0;
-        for (const Layer& l : model.layers) {
-            std::int64_t sum = 0;
-            for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
-                                    &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
-                                    &l.expand}) {
-                sum += w->encoded() ? w->values : 0;
-            }
-            most = std::max(most, sum);
-        }
-        return most;
-    }
+    std::int64_t layer_values() const { return decoded_layer_values(model); }
 
     // With device experts, coded matrices take spans of up to kSpanChunks chunks layer by layer,
     // so that a long prompt decodes each matrix once a span and not once a chunk; the span's
@@ -727,7 +869,7 @@ struct Executor::Impl {
             if (data == w.data) { return base + at; }
         }
         const std::int64_t values = std::int64_t(rows) * cols;
-        if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
+        if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words_active)) {
             decoded.clear();
             decoded_end = 0;
         }
@@ -1476,6 +1618,16 @@ struct Executor::Impl {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
         back(seq, seq.position + std::uint32_t(input.size()));
+        const int n = int(input.size());
+        if (n > int(options.prefill_chunk) && span_borrow && !borrow_span(n)) {
+            for (int row = 0; row < n; row += int(options.prefill_chunk)) {
+                const int m = std::min(n - row, int(options.prefill_chunk));
+                const bool last = row + m == n;
+                step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
+                     last ? first : 0, verifies);
+            }
+            return;
+        }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1484,7 +1636,6 @@ struct Executor::Impl {
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        const int n = int(input.size());
         if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || verifies) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
@@ -1492,6 +1643,7 @@ struct Executor::Impl {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
         }
+        if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
         seq.position += std::uint32_t(input.size());
     }
 
@@ -1603,9 +1755,11 @@ Memory Executor::memory() const {
         out.experts.bank_bytes += m.bank_bytes;
         out.experts.metadata_bytes += m.metadata_bytes;
         out.experts.pinned_bytes += m.pinned_bytes;
+        out.experts.locked_bytes += m.locked_bytes;
         out.experts.cache_slots += m.cache_slots;
         out.experts.banks += m.banks;
         out.experts.lent_slots += m.lent_slots;
+        out.experts.locked_slots += m.locked_slots;
     }
     return out;
 }

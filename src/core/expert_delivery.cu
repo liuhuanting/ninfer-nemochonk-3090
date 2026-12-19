@@ -2548,6 +2548,8 @@ void ExpertDelivery::invalidate() {
     auto& p = *impl_;
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }
     drain();
+    p.allocation.locked_bytes = 0;
+    p.allocation.locked_slots = 0;
     for (auto& layer : p.layers) {
         layer.tables.fill();
         std::memset(layer.mirror->data(), 0, layer.mirror->size());
@@ -2736,17 +2738,26 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         }
         // Read-only sanity: the global profile ranking needs no Basalt kLayerSlotWeights table.
         // Show where its locked and cached slots actually landed, once for this prime/validation.
+        std::vector<std::uint32_t> locked_pools(p.pools.size(), 0);
         for (std::size_t li = 0; li < p.layers.size(); ++li) {
             std::size_t locked_here = 0;
             for (std::size_t e = 0; e < p.layers[li].slot_of.size(); ++e) {
-                if (p.layers[li].slot_of[e] >= 0 &&
+                const auto slot = p.layers[li].slot_of[e];
+                if (slot >= 0 &&
                     p.tier->state(li, std::int32_t(e)) == ExpertTier::State::Pending) {
                     ++locked_here;
+                    ++locked_pools[p.slots[std::size_t(slot)].pool];
                 }
             }
             std::fprintf(stderr, "expert delivery: layer %zu locked %zu cached %u\n", li,
                          locked_here, p.layers[li].cached);
         }
+        std::uint64_t locked_bytes = 0;
+        for (std::size_t pool = 0; pool < p.pools.size(); ++pool) {
+            locked_bytes += p.backing(p.pools[pool], locked_pools[pool]);
+        }
+        p.allocation.locked_bytes = locked_bytes;
+        p.allocation.locked_slots = static_cast<std::uint32_t>(locked);
         std::fprintf(stderr, "expert delivery: locked %zu of %zu profile experts in the cache\n",
                      locked, placed);
         if (stranded != 0) {

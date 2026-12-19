@@ -1,6 +1,7 @@
 #include "models/mistral5/model.h"
 #include "artifact/views.h"
 #include "core/device_launch.h"
+#include "core/vmm.h"
 #include "core/weight_view.h"
 #include "models/expert_pinning.h"
 #include "models/mistral5/kernels.h"
@@ -148,6 +149,47 @@ void quantize_rows_host(const std::uint16_t* source, std::int64_t rows, int cols
 
 namespace ninfer::models::mistral5 {
 
+std::int64_t decoded_layer_values(const Model& model) {
+    std::int64_t most = 0;
+    for (const Layer& l : model.layers) {
+        std::int64_t sum = 0;
+        for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
+                                &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
+                                &l.expand}) {
+            sum += w->encoded() ? w->values : 0;
+        }
+        most = std::max(most, sum);
+    }
+    return most;
+}
+
+std::uint64_t prompt_span_reclaim(const Model& model, std::uint32_t prefill_chunk,
+                                  std::uint32_t max_context, std::uint64_t expert_slot,
+                                  int device) {
+    const std::uint64_t granule = vmm::granularity(device);
+    if (!granule || !prefill_chunk) { return 0; }
+    const std::uint64_t candidate =
+        std::min<std::uint64_t>(max_context, prompt_span_chunks * std::uint64_t(prefill_chunk));
+    if (candidate <= prefill_chunk) { return 0; }
+    const std::int64_t band = model.head.encoded() ? 8192 * std::int64_t(hidden) : 0;
+    const std::int64_t span = decoded_layer_values(model);
+    const std::uint64_t baseline_words =
+        std::uint64_t(std::max(model.coded_values, band)) * sizeof(kernels::B);
+    const std::uint64_t full_words =
+        std::uint64_t(std::max({model.coded_values, band, span})) * sizeof(kernels::B);
+    const std::uint64_t baseline_streams =
+        std::uint64_t(prefill_chunk) * 3 * hidden * sizeof(float);
+    const std::uint64_t full_streams = candidate * 3 * hidden * sizeof(float);
+    const auto round = [&](std::uint64_t bytes) {
+        return (bytes + granule - 1) / granule * granule;
+    };
+    const std::uint64_t reclaim =
+        (round(full_streams) - round(baseline_streams)) +
+        (round(full_words) - round(baseline_words));
+    if (reclaim < (200ULL << 20) || !expert_slot || reclaim / expert_slot < 60) { return 0; }
+    return reclaim;
+}
+
 bool is_mistral5(const artifact::Reader& reader) {
     const auto& parts = reader.directory().components;
     const auto text   = parts.find("text");
@@ -160,9 +202,10 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, int dense_bits, bool head_q6, bool mtp,
-                            bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer) {
+                            std::uint32_t max_context, std::uint32_t prefill_chunk,
+                            int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
+                            bool host_embedding, DeviceContext& device,
+                            const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -482,7 +525,20 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             // banks can lend slots during decode, but are not permanent homes. Allow for
             // allocation rounding, and never subtract the short-context KV loan here.
             // Disjoint workspace arena aliasing reclaimed 152 MiB (scores + top + router + span).
-            constexpr std::uint64_t kFixed = 4808ULL << 20, kStateBytesPerToken = 5248;
+            // The fixed-VA candidate subtracts only the span tail it will actually lend, using
+            // the same chunk, decoded layers, granule rounding and 200 MiB / 60-slot gate as the
+            // executor. Mistral 5's GGUF expert rows carry the stored 512-byte zero tail.
+            std::uint64_t slot = 0;
+            if (!stored.pieces().empty() && !stored.pieces().front().empty()) {
+                for (const auto& piece : stored.pieces().front().front()) {
+                    slot += (piece.bytes + 512 + 255) / 256 * 256;
+                }
+            }
+            const std::uint64_t reclaim = prompt_span_reclaim(
+                out, prefill_chunk, max_context, slot, device.rank(0).device);
+            const std::uint64_t kFixed =
+                (4808ULL << 20) - std::min(reclaim, 4808ULL << 20);
+            constexpr std::uint64_t kStateBytesPerToken = 5248;
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
             assumed = free > planned + after ? free - planned - after : 0;

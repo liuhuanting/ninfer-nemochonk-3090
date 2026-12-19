@@ -215,8 +215,10 @@ struct ExpertDeliveryStats {
 }
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
+    // Physical granules containing primed experts locked against eviction, and their slot count.
+    std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
-    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0;
+    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, locked_slots = 0;
 };
 
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses
