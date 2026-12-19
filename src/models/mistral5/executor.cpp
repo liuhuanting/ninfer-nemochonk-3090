@@ -16,6 +16,7 @@
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include <cublas_v2.h>
 #include <algorithm>
@@ -62,6 +63,66 @@ struct Caches {
     void* p = nullptr;
     std::size_t bytes = 0;
     std::uint32_t backed = 0; // positions backed in every layer
+};
+
+// A fixed-VA workspace whose ordinary chunk/decode prefix stays backed. A wide prompt maps only
+// the span tail it needs, then returns those granules to the elastic expert cache. The reservation
+// and every pointer captured in a CUDA Graph stay unchanged throughout.
+struct FixedWorkspace {
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0;     // logical capacity
+    std::size_t baseline = 0;  // logical bytes every ordinary chunk needs
+    std::size_t resident = 0;  // physical prefix backed at rest, granule-aligned
+
+    void reset(std::size_t logical, std::size_t ordinary, int device) {
+        bytes = logical;
+        baseline = ordinary;
+        resident = 0;
+        p = nullptr;
+        if (!bytes) {
+            region = GrowableRegion();
+            return;
+        }
+        region = GrowableRegion(bytes, {.device = device});
+        p = region.data();
+        const std::size_t granule = region.granule();
+        resident = std::min(region.bytes(), (baseline + granule - 1) / granule * granule);
+        if (resident && !region.map(0, resident)) {
+            throw DeviceMemoryExhausted("Mistral 5 Nano: cannot back the fixed workspace prefix");
+        }
+    }
+
+    std::size_t end_for(std::size_t required) const {
+        if (!region) { return 0; }
+        const std::size_t granule = region.granule();
+        const std::size_t logical = std::max(required, baseline);
+        return std::min(region.bytes(), (logical + granule - 1) / granule * granule);
+    }
+
+    std::size_t borrow_bytes(std::size_t required) const {
+        return end_for(required) - resident;
+    }
+
+    bool borrow(std::size_t required) {
+        const std::size_t end = end_for(required);
+        return end == resident || region.map(resident, end - resident);
+    }
+
+    void map_all() {
+        if (region && resident < region.bytes() &&
+            !region.map(resident, region.bytes() - resident)) {
+            throw DeviceMemoryExhausted("Mistral 5 Nano: cannot back the prompt workspace");
+        }
+    }
+
+    void release() {
+        if (region && resident < region.bytes()) {
+            region.unmap(resident, region.bytes() - resident);
+        }
+    }
+
+    std::size_t reclaimable() const { return region ? region.bytes() - resident : 0; }
 };
 
 struct Sequence {
@@ -111,15 +172,36 @@ struct Executor::Impl {
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
-    DeviceBuffer words;
+    FixedWorkspace words;
+    std::size_t words_active = 0; // logical bytes available to the current call's decoded cache
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
+    // --fast-prefill: a prompt's wide products of the text layers' matrices with BF16 outputs (not
+    // the router's FP32 ones) in integer arithmetic on the MMQ kernels, the weights rounded to
+    // ggml Q8_0 rows (`rounded`, each matrix once a layer) and the inputs to Q8_1. The products of
+    // a band of q8_band rows pass through an FP32 plane.
+    DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
+    std::vector<std::pair<Weight, std::int64_t>> rounded;
+    std::int64_t rounded_end = 0;
+    int q8_band              = 0;
+    bool integer_layers      = false;
+    bool prompting           = false; // the call that runs is a prompt's (forward(), forward_pieces())
+    static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
+    static constexpr std::int64_t rounded_bytes(std::int64_t values) {
+        return (values / 32 * 34 + 255) / 256 * 256;
+    }
     // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
-    DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
-    DeviceBuffer router, weights, branch, routing;
+    struct BufferView {
+        void* p           = nullptr;
+        std::size_t bytes = 0;
+    };
+    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, indices;
+    FixedWorkspace streams;
+    DeviceBuffer weights, branch, routing;
+    BufferView scratch, scores, top, router;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
@@ -176,6 +258,7 @@ struct Executor::Impl {
     // (coded_span()). Every chunk computes the bits it would alone.
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
+    bool span_borrow                           = false;
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
     // takes the one after its last kept token. With many sequences it keeps only the state before
     // the call (`replays`), and the kept tokens run again.
@@ -253,27 +336,90 @@ struct Executor::Impl {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
         };
+        auto reserve_fixed     = [&](FixedWorkspace& block, std::size_t bytes,
+                                 std::size_t baseline) {
+            block.reset(bytes, baseline, device.rank(0).device);
+            memory.workspace_bytes += bytes;
+        };
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
+        if (options.fast_prefill && integer_dense()) {
+            std::int64_t most = 0;
+            for (const Layer& l : model.layers) {
+                std::int64_t sum = 0;
+                for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
+                                        &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
+                                        &l.expand}) {
+                    sum += *w ? rounded_bytes(w->values) : 0;
+                }
+                most = std::max(most, sum);
+            }
+            constexpr int widest = std::max({hidden, 4096, 12288, width, latent});
+            q8_band = std::max(128, int(kPlaneBytes / (n * sizeof(float))) / 128 * 128);
+            reserve(q8_weights, std::size_t(most));
+            reserve(q8_input, ops::gguf::matrix_activation_bytes(widest, int(n)));
+            reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
+            reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
+        }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
-        reserve(router, n * experts * sizeof(float));
         reserve(indices, n * selected * sizeof(int));
         reserve(weights, n * selected * sizeof(float));
+        // Alias strictly non-overlapping per-phase buffers inside one fixed-VA arena so CUDA
+        // Graph addresses stay fixed and reclaimed VRAM becomes decode expert cache slots:
+        //   - common prefix [0, tmp_off): x, y, routed, down
+        //   - MoE wide phase: tmp = intermediate + products [tmp_off, moe_end)
+        //   - GDP mixer phase: d.{q..out} + span/TC-WY workspace [tmp_off, gdp_end)
+        //   - Attention mixer phase: a.{q..out} + results, then scores + top [tmp_off, attn_end)
+        //   - Route phase: router [tmp_off, tmp_off + router_bytes)
+        //     (for narrow forked calls n <= projection_tokens, router and fork_experts' tail
+        //      slice stay strictly disjoint from mixer's a.* and scores/top).
+        const auto align256 = [](std::size_t bytes) {
+            return (bytes + 255) & ~std::size_t(255);
+        };
+        const std::size_t common_prefix = align256(n * (3 * hidden + latent) * sizeof(B));
+        const std::size_t moe_tmp_bytes = align256(n * selected * (width + latent) * sizeof(B));
+        const std::size_t gdp_tmp_bytes =
+            align256(n * (3072 + 9216 + 4608 + 80 + 32 + 1536 + 1536) * sizeof(B)) +
+            align256(kernels::span_workspace_bytes(int(n)));
+        const std::size_t attn_tmp_bytes =
+            align256(n * (4096 + 256 + 256 + 128 + 16 + 512 + 4096) * sizeof(B)) +
+            align256(std::min<std::size_t>(n, kernels::piece_tokens) * kernels::attention_parts *
+                         sizeof(float) +
+                     256);
+        const std::size_t router_bytes = align256(n * experts * sizeof(float));
+        const std::size_t narrow_n     = std::min<std::size_t>(n, kernels::projection_tokens);
+        const std::size_t narrow_router_bytes = align256(narrow_n * experts * sizeof(float));
+        const std::size_t narrow_fork_bytes =
+            align256(narrow_n * (selected * (width + latent) + 2 * latent) * sizeof(B));
+        std::size_t scores_bytes = 0, top_bytes = 0;
         if (options.max_context > index_top) {
             index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
-            reserve(top, n * index_top * sizeof(int));
+            scores_bytes =
+                align256(index_rows * std::size_t(kernels::index_stride(options.max_context)) *
+                         sizeof(unsigned));
+            top_bytes = align256(n * index_top * sizeof(int));
         }
-        // Three independent hidden-width slots, a latent vector and the larger of the
-        // mixer, dense and routed MLP workspaces. Reuse starts at a stream boundary. The mixer
-        // rounds its projections' tokens up to whole spans.
-        reserve(scratch, n * (3 * hidden + latent + selected * (width + latent)) * sizeof(B) +
-                             kernels::span_workspace_bytes(1));
+        const std::size_t router_off = common_prefix;
+        const std::size_t scores_off =
+            common_prefix + align256(std::max(attn_tmp_bytes, narrow_router_bytes));
+        const std::size_t top_off   = scores_off + scores_bytes;
+        const std::size_t top_end   = top_off + top_bytes;
+        const std::size_t arena_len = std::max({common_prefix + moe_tmp_bytes,
+                                                common_prefix + gdp_tmp_bytes, top_end,
+                                                std::max(top_end, router_off + router_bytes) +
+                                                    narrow_fork_bytes});
+        reserve(workspace_arena, arena_len);
+        auto* arena_base = static_cast<std::byte*>(workspace_arena.p);
+        scratch          = {arena_base, arena_len};
+        router           = {arena_base + router_off, router_bytes};
+        if (scores_bytes) {
+            scores = {arena_base + scores_off, scores_bytes};
+            top    = {arena_base + top_off, top_bytes};
+        }
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
         if (m.vision) {
             const std::size_t cells = options.image_cells;
@@ -305,19 +451,48 @@ struct Executor::Impl {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
+        if (n >= 64) { // fork_experts() needs room in `scratch`; route() stays on the main stream
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         if (options.expert_parallel) { plan_ranges(); }
-        span_tokens = plan_span();
+        const std::uint64_t slot = growing ? expert_slot() : 0;
+        const std::uint64_t planned_reclaim = prompt_span_reclaim(
+            model, options.prefill_chunk, options.max_context, slot, device.rank(0).device);
+        span_borrow = growing && planned_reclaim != 0;
+        span_tokens = span_borrow
+                          ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                options.max_context,
+                                prompt_span_chunks * std::uint64_t(options.prefill_chunk)))
+                          : plan_span();
         if (m.coded) {
             const std::int64_t band =
                 m.head.encoded() ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
-            reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
+            const std::size_t baseline =
+                std::size_t(std::max(m.coded_values, band)) * sizeof(B);
+            const std::size_t full =
+                std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
+            reserve_fixed(words, full, baseline);
         }
         reserve(tokens, span_tokens * sizeof(int));
-        reserve(streams, span_tokens * span_row);
+        reserve_fixed(streams, span_tokens * span_row,
+                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
+        const std::uint64_t reclaim = streams.reclaimable() + words.reclaimable();
+        if (span_borrow && reclaim != planned_reclaim) {
+            throw std::logic_error("Mistral 5 Nano: prompt-span reclaim differs from its pinning plan");
+        }
+        if (span_borrow) {
+            words_active = words.baseline;
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span fixed-VA borrow %llu bytes (%.0f MiB; "
+                         "streams %zu, words %zu)\n",
+                         static_cast<unsigned long long>(reclaim), double(reclaim) / 1048576,
+                         streams.reclaimable(), words.reclaimable());
+        } else {
+            streams.map_all();
+            words.map_all();
+            words_active = words.bytes;
+        }
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * selected * sizeof(int));
@@ -501,6 +676,63 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
+    // Map a wide span's fixed-VA tails after its KV rows are backed. The locked profile experts
+    // and the KV already backed must both fit beside the borrow; otherwise ordinary chunks run
+    // from the permanently resident prefix without changing their arithmetic.
+    bool borrow_span(std::uint32_t n) {
+        if (!span_borrow) { return true; }
+        const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
+        const std::size_t word_bytes = words.borrow_bytes(words.bytes);
+        const std::uint64_t borrow = stream_bytes + word_bytes;
+        const auto memory = delivery->memory();
+        const std::uint64_t backed = kv_backed.load(std::memory_order_relaxed);
+        const std::uint64_t available = memory.cache_bytes > memory.locked_bytes
+                                            ? memory.cache_bytes - memory.locked_bytes
+                                            : 0;
+        if (backed > available || borrow > available - backed) {
+            words_active = words.baseline;
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span borrow refused at %u tokens (KV %llu + "
+                         "borrow %llu > cache %llu - locked %llu); using chunks\n",
+                         n, static_cast<unsigned long long>(backed),
+                         static_cast<unsigned long long>(borrow),
+                         static_cast<unsigned long long>(memory.cache_bytes),
+                         static_cast<unsigned long long>(memory.locked_bytes));
+            return false;
+        }
+        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::uint64_t need = borrow + keep;
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        while (free < need) {
+            const auto freed = delivery->shrink_cache(
+                std::max<std::uint64_t>(need - free, 64ULL << 20));
+            if (!freed) { break; }
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        }
+        if (!streams.borrow(std::size_t(n) * span_row) || !words.borrow(words.bytes)) {
+            streams.release();
+            words.release();
+            words_active = words.baseline;
+            (void)cudaGetLastError();
+            delivery->grow_cache();
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
+                         n);
+            return false;
+        }
+        words_active = words.bytes;
+        return true;
+    }
+
+    void give_back_span() {
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        streams.release();
+        words.release();
+        words_active = words.baseline;
+        delivery->grow_cache();
+    }
+
     // An expert's bytes in a device slot.
     std::uint64_t expert_slot() const {
         std::uint64_t slot = 0;
@@ -606,19 +838,7 @@ struct Executor::Impl {
     }
 
     // The most values of one layer's coded matrices.
-    std::int64_t layer_values() const {
-        std::int64_t most = 0;
-        for (const Layer& l : model.layers) {
-            std::int64_t sum = 0;
-            for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
-                                    &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
-                                    &l.expand}) {
-                sum += w->encoded() ? w->values : 0;
-            }
-            most = std::max(most, sum);
-        }
-        return most;
-    }
+    std::int64_t layer_values() const { return decoded_layer_values(model); }
 
     // With device experts, coded matrices take spans of up to kSpanChunks chunks layer by layer,
     // so that a long prompt decodes each matrix once a span and not once a chunk; the span's
@@ -649,7 +869,7 @@ struct Executor::Impl {
             if (data == w.data) { return base + at; }
         }
         const std::int64_t values = std::int64_t(rows) * cols;
-        if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
+        if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words_active)) {
             decoded.clear();
             decoded_end = 0;
         }
@@ -659,11 +879,61 @@ struct Executor::Impl {
         return base + decoded.back().second;
     }
 
+    // Whether the device runs --fast-prefill's dense products: not Volta, whose FP16 tensor cores
+    // outrun its integer dot products.
+    static bool integer_dense() {
+        return !ops::current_device_volta() &&
+               ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
+    }
+
+    // The Q8_0 rows of matrix `w`, rounded at its first wide call of the layer.
+    const void* rounded_of(const Matrix& w, int rows, int cols) {
+        auto* base = static_cast<std::byte*>(q8_weights.p);
+        for (const auto& [data, at] : rounded) {
+            if (data == w.data) { return base + at; }
+        }
+        const std::int64_t values = std::int64_t(rows) * cols, bytes = rounded_bytes(values);
+        if (rounded_end + bytes > std::int64_t(q8_weights.bytes)) {
+            rounded.clear();
+            rounded_end = 0;
+        }
+        const B* words = w.encoded() ? words_of(w, 0, rows, cols) : static_cast<const B*>(w.data);
+        kernels::round_q8_0(words, values, base + rounded_end, stream);
+        rounded.emplace_back(w.data, rounded_end);
+        rounded_end += bytes;
+        return base + rounded.back().second;
+    }
+
+    // --fast-prefill's product of a text layer's matrix: Q8_0 weights and Q8_1 inputs, chunk by
+    // chunk of tokens and band by band of rows.
+    void integer_linear(const Matrix& w, const B* x, B* out, int rows, int cols, int n) {
+        using ops::gguf::GgmlType;
+        const auto* weights          = static_cast<const std::byte*>(rounded_of(w, rows, cols));
+        const std::int64_t row_bytes = cols / 32 * 34;
+        const int columns            = int(options.prefill_chunk);
+        for (int first = 0; first < n; first += columns) {
+            const int m = std::min(columns, n - first);
+            ops::gguf::quantize_matrix_activation(GgmlType::Q8_0, x + std::int64_t(first) * cols,
+                                                  cols, m, nullptr, q8_input.p, stream);
+            for (int row = 0; row < rows; row += q8_band) {
+                ops::gguf::matrix_product_bf16(
+                    GgmlType::Q8_0, weights + row * row_bytes, row_bytes,
+                    std::min(q8_band, rows - row), cols, q8_input.p, m,
+                    out + std::int64_t(first) * rows + row, rows,
+                    static_cast<float*>(q8_plane.p), q8_fixup.p, stream);
+            }
+        }
+    }
+
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
+            return;
+        }
+        if (integer_layers && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
+            integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
             return;
         }
         const int band = &w == &model.head ? kHeadRows : rows;
@@ -987,6 +1257,27 @@ struct Executor::Impl {
         linear(l.down, tmp, y, hidden, dim, n);
     }
 
+    // The delivery's products are ready: add CPU rows and peer rows, combine them and expand on
+    // the calling stream. In a forked call this is after join_experts(), not on the side stream.
+    void finish_delivery(const Layer& l, B* sum, B* routed, B* products, int n) {
+        const auto* share = static_cast<const float*>(weights.p);
+        const auto* ids   = static_cast<const int*>(indices.p);
+        if (call.cpu) {
+            kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
+                               call.cpu, n, stream);
+        }
+        if (!ranges.empty()) {
+            const auto parts =
+                exchange->collect(std::size_t(n) * selected * latent * sizeof(B), slot, stream);
+            for (std::size_t r = 1; r < peers.size(); ++r) {
+                kernels::gather_rows(static_cast<const B*>(parts[r - 1]), products, ids,
+                                     int(ranges[r].first), int(ranges[r].second), n, stream);
+            }
+        }
+        kernels::combine(l, products, share, sum, n, stream);
+        linear(l.expand, sum, routed, hidden, latent, n);
+    }
+
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
         const auto* share = static_cast<const float*>(weights.p);
@@ -994,47 +1285,62 @@ struct Executor::Impl {
         B* products       = tmp + n * selected * width;
         if (!delivery) {
             kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream);
-        } else {
-            // A narrow call's experts at hand run while the others arrive or the CPU computes them.
-            held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
-                          ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                          products, routing.p, n, stream);
-            if (call.cpu) {
-                kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
-                                   call.cpu, n, stream);
-            }
-            if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * selected * latent * sizeof(B), slot, stream);
-                for (std::size_t r = 1; r < peers.size(); ++r) {
-                    kernels::gather_rows(static_cast<const B*>(parts[r - 1]), products, ids,
-                                         int(ranges[r].first), int(ranges[r].second), n, stream);
-                }
-            }
-            kernels::combine(l, products, share, sum, n, stream);
+            linear(l.expand, sum, routed, hidden, latent, n);
+            return;
         }
-        linear(l.expand, sum, routed, hidden, latent, n);
+        // A narrow call's experts at hand run while the others arrive or the CPU computes them.
+        held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                      ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
+                      products, routing.p, n, stream);
+        finish_delivery(l, sum, routed, products, n);
     }
 
-    // The routed branch of a narrow call, from its input `routed`: on the side stream, beside the
-    // layer's mixer and shared MLP, until join(). Both read the layer's input and neither reads the
-    // other. Its buffers lie at the end of `scratch`, past what the others take of a narrow call.
+    struct ForkBuffers {
+        B *down, *sum, *tmp, *products;
+    };
+
+    // The fork's buffers lie at the end of `scratch`, past what the mixer takes of a narrow call.
+    ForkBuffers fork_buffers(int n) const {
+        B* end = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
+        B* tmp = end - n * selected * (width + latent);
+        B* sum = tmp - n * latent;
+        return {sum - n * latent, sum, tmp, tmp + n * selected * width};
+    }
+
+    // Route and its delivery doorbell run on the main stream before the mixer fills every SM.
+    // Only the local held products fork to the side stream; their consumers rejoin below. With
+    // device-resident experts and no delivery, the original whole branched call is unchanged.
     void fork_experts(const Layer& l, B* routed, int n) {
-        B* end  = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
-        B* tmp  = end - n * selected * (width + latent);
-        B* sum  = tmp - n * latent;
-        B* down = sum - n * latent;
+        const auto b = fork_buffers(n);
+        if (!delivery) {
+            CUDA_CHECK(cudaEventRecord(forked.event, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+            std::swap(stream, side.stream);
+            route(l, routed, b.down, n);
+            routed_experts(l, b.down, b.sum, routed, b.tmp, n);
+            std::swap(stream, side.stream);
+            return;
+        }
+        route(l, routed, b.down, n);
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
         CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
         std::swap(stream, side.stream);
-        route(l, routed, down, n);
-        routed_experts(l, down, sum, routed, tmp, n);
+        const auto* ids = static_cast<const int*>(indices.p);
+        held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                      ranges.empty() ? ids : static_cast<const int*>(local.p), b.down, b.tmp,
+                      b.products, routing.p, n, stream);
         std::swap(stream, side.stream);
     }
 
     void join_experts() {
         CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
         CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+    }
+
+    void finish_forked_experts(const Layer& l, B* routed, int n) {
+        if (!delivery) { return; }
+        const auto b = fork_buffers(n);
+        finish_delivery(l, b.sum, routed, b.products, n);
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
@@ -1058,13 +1364,17 @@ struct Executor::Impl {
         a.form     = KvForm::Bf16;
         a.round_kv = false;
         a.k        = projected;
-        a.v      = a.k + n * 256;
-        linear(l.k, tmp, a.k, 256, hidden, n);
-        linear(l.v, tmp, a.v, 256, hidden, n);
+        a.v        = a.k + n * 256;
         if (options.max_context > index_top) {
             a.idx_k = a.v + n * 256;
-            linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
+            const std::array<kernels::Projection, 3> kv_parts{
+                {{l.k, a.k, 256, false}, {l.v, a.v, 256, false}, {l.idx_k, a.idx_k, 128, false}}};
+            linears(kv_parts, tmp, hidden, n);
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
+        } else {
+            const std::array<kernels::Projection, 2> kv_parts{
+                {{l.k, a.k, 256, false}, {l.v, a.v, 256, false}}};
+            linears(kv_parts, tmp, hidden, n);
         }
         kernels::draft_cache(a, layer_cache(seq, l.state), at, n, stream);
     }
@@ -1099,6 +1409,7 @@ struct Executor::Impl {
         feed_forward(l, x, y, tmp, 1);
         if (forked) {
             join_experts();
+            finish_forked_experts(l, routed, 1);
         } else {
             routed_experts(l, down, x, routed, tmp, 1);
         }
@@ -1209,6 +1520,7 @@ struct Executor::Impl {
                 if (l.bank >= 0) {
                     if (forked) {
                         join_experts();
+                        finish_forked_experts(l, routed, n);
                     } else {
                         routed_experts(l, down, x, routed, tmp, n);
                     }
@@ -1217,17 +1529,21 @@ struct Executor::Impl {
             }
             if (!carries) { connect(residual, {}, n); }
         };
-        keeps_decoded = model.coded && n > chunk;
+        keeps_decoded  = model.coded && n > chunk;
+        integer_layers = options.fast_prefill && prompting && q8_weights.p != nullptr;
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
+            rounded.clear();
+            rounded_end = 0;
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                       limit - n + row + m);
             }
         }
-        keeps_decoded = false;
+        keeps_decoded  = false;
+        integer_layers = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
@@ -1302,6 +1618,16 @@ struct Executor::Impl {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
         back(seq, seq.position + std::uint32_t(input.size()));
+        const int n = int(input.size());
+        if (n > int(options.prefill_chunk) && span_borrow && !borrow_span(n)) {
+            for (int row = 0; row < n; row += int(options.prefill_chunk)) {
+                const int m = std::min(n - row, int(options.prefill_chunk));
+                const bool last = row + m == n;
+                step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
+                     last ? first : 0, verifies);
+            }
+            return;
+        }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1310,7 +1636,6 @@ struct Executor::Impl {
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        const int n = int(input.size());
         if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || verifies) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
@@ -1318,6 +1643,7 @@ struct Executor::Impl {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
         }
+        if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
         seq.position += std::uint32_t(input.size());
     }
 
@@ -1429,9 +1755,11 @@ Memory Executor::memory() const {
         out.experts.bank_bytes += m.bank_bytes;
         out.experts.metadata_bytes += m.metadata_bytes;
         out.experts.pinned_bytes += m.pinned_bytes;
+        out.experts.locked_bytes += m.locked_bytes;
         out.experts.cache_slots += m.cache_slots;
         out.experts.banks += m.banks;
         out.experts.lent_slots += m.lent_slots;
+        out.experts.locked_slots += m.locked_slots;
     }
     return out;
 }
@@ -1557,6 +1885,12 @@ std::uint32_t Executor::position(std::uint32_t slot) const {
 }
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+    struct PromptScope {
+        bool& flag;
+        bool prev;
+        explicit PromptScope(bool& f) : flag(f), prev(f) { flag = true; }
+        ~PromptScope() { flag = prev; }
+    } scope(impl_->prompting);
     impl_->step(slot, input, rows);
 }
 
@@ -1593,6 +1927,12 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 }
 
 void Executor::forward_pieces(std::span<const Piece> pieces) {
+    struct PromptScope {
+        bool& flag;
+        bool prev;
+        explicit PromptScope(bool& f) : flag(f), prev(f) { flag = true; }
+        ~PromptScope() { flag = prev; }
+    } scope(impl_->prompting);
     std::uint32_t row = 0;
     for (const auto& p : pieces) {
         impl_->step(p.sequence, p.tokens, p.logits ? 1 : 0, row);

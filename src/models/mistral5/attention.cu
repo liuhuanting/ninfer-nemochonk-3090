@@ -1,6 +1,7 @@
 // The sparse attention of a prompt chunk: sixteen query heads a token over one key and value head,
 // on the 2048 positions its four index heads score highest.
 #include "models/mistral5/kv_rows.cuh"
+#include "models/mistral5/select_radix.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/device_multiprocessors.h"
@@ -239,7 +240,7 @@ constexpr int kLive = 2048;
 
 template <int Capacity>
 __global__ void __launch_bounds__(256)
-    select_kernel(Attention a, const int* position, int first, int keys_end, int stride) {
+    select_kernel_serial(Attention a, const int* position, int first, int keys_end, int stride) {
     constexpr int kBatch = 2048, kRows = kBatch / 256;
     extern __shared__ unsigned shared[];
     unsigned* keys = shared;
@@ -389,6 +390,27 @@ __global__ void __launch_bounds__(256)
                   [&](int slot, int i, unsigned) { top[slot] = ids[i]; });
 }
 
+// Three-pass (11+11+10 bit) radix selection over the ordered score keys. Unlike the serial
+// fallback above, this needs no candidate array or 32 bit-by-bit kth() scans: rows through 8192
+// keys stay in registers after one global read, and longer rows use vectorized three-pass scans.
+__global__ void __launch_bounds__(radix::kThreads)
+    select_kernel(Attention a, const int* position, int first, int keys_end, int stride) {
+    (void)keys_end; // the radix scans the row directly; the serial path's group maxima are optional
+    const int t = first + blockIdx.x, count = *position + t + 1;
+    if (count <= index_top) { return; }
+    const unsigned* scores = a.scores + std::int64_t(blockIdx.x) * stride;
+    int* top = a.top + std::int64_t(t) * index_top;
+    __shared__ radix::Shared shared;
+    const auto emit = [&](int rank, std::int64_t i, std::uint32_t) {
+        top[rank] = static_cast<int>(i);
+    };
+    if (count <= radix::kChunkKeys) {
+        radix::select_reg8k(shared, scores, count, index_top, emit);
+    } else {
+        radix::select(shared, scores, count, index_top, emit);
+    }
+}
+
 // ---- Attention ----------------------------------------------------------------------------------
 // Block (token, piece), four warps: one piece of the token's 2048 positions, all of them in a wide
 // call. The sixteen query heads are the rows of the MMAs. Positions pass
@@ -400,7 +422,9 @@ __global__ void __launch_bounds__(256)
 constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
 
 // Coded rows (all but BF16) pass through registers as in index_tc_kernel: tile c + 1's keys load
-// while tile c's values multiply, and its values while its keys score.
+// while tile c's values multiply, and its values while its keys score. In FP8 mode keys and values
+// never live in shared memory at the same time, so one tile buffer serves both (45.5 -> 29.0 KiB,
+// freeing L1/SMEM capacity on sm_86).
 template <KvForm F>
 __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
@@ -410,7 +434,7 @@ __global__ void __launch_bounds__(128, 2)
     constexpr RowLayout L  = row_layout(F);
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
     __shared__ __align__(16) B queries[16][kPitch];
-    __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
+    __shared__ __align__(16) B tiles[Fp8 ? 1 : 2][kTile][kPitch]; // keys (and values in FP8), values
     __shared__ __align__(16) B probs[3][16][kProbPitch];
     __shared__ float maxima[4][16], sums[4][16];
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -476,7 +500,7 @@ __global__ void __launch_bounds__(128, 2)
             } else {
                 widen_piece<KC>(held[part][k], scale[part][k], lo, hi);
             }
-            auto* to = &tiles[part][piece / 16][16 * (piece % 16)];
+            auto* to = &tiles[0][piece / 16][16 * (piece % 16)];
             *reinterpret_cast<uint4*>(to)     = lo;
             *reinterpret_cast<uint4*>(to + 8) = hi;
         }
@@ -592,7 +616,7 @@ __global__ void __launch_bounds__(128, 2)
             for (int j = 0; j < 8; j += 2) {
                 unsigned b[4];
                 ldmatrix_x4_t(b[0], b[1], b[2], b[3],
-                              smem_addr(&tiles[1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
+                              smem_addr(&tiles[Fp8 ? 0 : 1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
                                               [64 * warp + 8 * j + 8 * (lane >> 4)]));
 #    pragma unroll
                 for (int i = 0; i < 6; ++i) {
@@ -676,13 +700,29 @@ bool wide_selection() {
 }
 
 template <int Capacity>
-void select(Attention a, const int* position, int first, int keys_end, int stride, int n,
-            cudaStream_t stream) {
+void select_serial(Attention a, const int* position, int first, int keys_end, int stride, int n,
+                   cudaStream_t stream) {
     // Only the dynamic part: the static arrays (4,160 bytes) count apart. With 5376 candidates both
     // fit the 48 KiB of a Pascal block.
     constexpr int kBytes = Capacity * 2 * sizeof(unsigned);
-    raise_dynamic_shared_memory(select_kernel<Capacity>, kBytes);
-    select_kernel<Capacity><<<n, 256, kBytes, stream>>>(a, position, first, keys_end, stride);
+    raise_dynamic_shared_memory(select_kernel_serial<Capacity>, kBytes);
+    select_kernel_serial<Capacity><<<n, 256, kBytes, stream>>>(a, position, first, keys_end, stride);
+}
+
+void select_radix(Attention a, const int* position, int first, int keys_end, int stride, int n,
+                  cudaStream_t stream) {
+    select_kernel<<<n, radix::kThreads, 0, stream>>>(a, position, first, keys_end, stride);
+}
+
+void launch_selection(Attention a, const int* position, int first, int keys_end, int stride, int n,
+                      cudaStream_t stream) {
+    if (ops::current_device_tier() != ops::DeviceTier::Pascal) {
+        select_radix(a, position, first, keys_end, stride, n, stream);
+    } else if (wide_selection()) {
+        select_serial<8192>(a, position, first, keys_end, stride, n, stream);
+    } else {
+        select_serial<5376>(a, position, first, keys_end, stride, n, stream);
+    }
 }
 
 } // namespace
@@ -692,6 +732,17 @@ int index_rows(int context, int n) {
     const std::int64_t fit = kBytes / (index_stride(context) * std::int64_t(sizeof(unsigned)));
     return int(
         std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
+}
+
+// Selection over score rows that a caller has already computed, in the same increasing-index
+// order as select_positions(). This keeps parity tests independent of the attention cache.
+void select_scores(const unsigned* scores, const int* position, int first, int keys_end,
+                   int stride, int* top, int n, cudaStream_t stream) {
+    Attention a{};
+    a.scores = const_cast<unsigned*>(scores);
+    a.top    = top;
+    launch_selection(a, position, first, keys_end, stride, n, stream);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows,
@@ -714,11 +765,7 @@ void select_positions(Attention a, const void* cache, const int* position, int l
                                                                                first, stride);
         }
         const int most = tiles ? keys : 0;
-        if (wide_selection()) {
-            select<8192>(a, position, first, most, stride, m, stream);
-        } else {
-            select<5376>(a, position, first, most, stride, m, stream);
-        }
+        launch_selection(a, position, first, most, stride, m, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

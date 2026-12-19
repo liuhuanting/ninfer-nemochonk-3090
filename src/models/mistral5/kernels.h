@@ -145,6 +145,9 @@ inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; 
 inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
 
 int index_rows(int context, int n);
+// Selection over ordered score rows already computed, with the same increasing-index output.
+void select_scores(const unsigned* scores, const int* position, int first, int keys_end,
+                   int stride, int* top, int n, cudaStream_t stream);
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions. A call of a few tokens
@@ -195,6 +198,10 @@ inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, i
 
 // Rows [first, first + rows) of a coded or --dense-bits matrix as BF16 words.
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
+
+// out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
+// for --fast-prefill's integer products.
+void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream);
 
 // BF16 rows [rows][cols] to the --dense-bits layout in `packed` (rows_bytes of it), at load.
 void quantize_rows(const B* in, int rows, int cols, int bits, void* packed, cudaStream_t stream);

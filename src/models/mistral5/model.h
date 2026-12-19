@@ -67,12 +67,20 @@ struct Model {
 };
 
 bool is_mistral5(const artifact::Reader& reader);
+inline constexpr std::uint32_t prompt_span_chunks = 5;
+// Encoded values of one layer, and the physical span tail a five-chunk candidate would lend to
+// the elastic expert cache (0 when the candidate is below the 200 MiB / 60-slot gate).
+std::int64_t decoded_layer_values(const Model& model);
+std::uint64_t prompt_span_reclaim(const Model& model, std::uint32_t prefill_chunk,
+                                  std::uint32_t max_context, std::uint64_t expert_slot,
+                                  int device);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, int dense_bits, bool head_q6, bool mtp,
-                            bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer);
+                            std::uint32_t max_context, std::uint32_t prefill_chunk,
+                            int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
+                            bool host_embedding, DeviceContext& device,
+                            const StartupObserver* observer);
 
 } // namespace ninfer::models::mistral5

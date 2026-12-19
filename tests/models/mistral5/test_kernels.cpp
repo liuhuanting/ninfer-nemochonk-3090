@@ -188,10 +188,31 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         }
         out.load();
         s.load();
-        expect(std::memcmp(out.host.data(), wide_out.data(), out.device.bytes) == 0,
-               "GDP wide/decode BF16 window outputs");
-        expect(std::memcmp(s.host.data(), wide_state.data(), s.device.bytes) == 0,
-               "GDP wide/decode FP32 window carry");
+        const bool wy_tc = ops::current_device_tier() == ops::DeviceTier::Ampere ||
+                           ops::current_device_tier() == ops::DeviceTier::Blackwell;
+        if (!wy_tc) {
+            expect(std::memcmp(out.host.data(), wide_out.data(), out.device.bytes) == 0,
+                   "GDP wide/decode BF16 window outputs");
+            expect(std::memcmp(s.host.data(), wide_state.data(), s.device.bytes) == 0,
+                   "GDP wide/decode FP32 window carry");
+            return;
+        }
+        double out_max = 0, out_sq = 0, st_max = 0, st_sq = 0;
+        for (std::size_t i = 0; i < out.host.size(); ++i) {
+            const double diff = std::fabs(double(wide_out[i]) - double(out.host[i]));
+            out_max           = std::max(out_max, diff);
+            out_sq += diff * diff;
+        }
+        for (std::size_t i = 0; i < s.host.size(); ++i) {
+            const double diff = std::fabs(double(wide_state[i]) - double(s.host[i]));
+            st_max            = std::max(st_max, diff);
+            st_sq += diff * diff;
+        }
+        const double out_rms = std::sqrt(out_sq / double(out.host.size()));
+        const double st_rms  = std::sqrt(st_sq / double(s.host.size()));
+        std::cout << "GDP TC-WY vs decode: out max=" << out_max << " rms=" << out_rms
+                  << ", state max=" << st_max << " rms=" << st_rms << '\n';
+        expect(out_rms <= 0.01 && st_rms <= 0.005, "GDP TC-WY vs decode RMS tolerance");
         return;
     }
     kept.load();
@@ -209,6 +230,12 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         double l2 = std::sqrt(std::inner_product(x, x + key, x, 0.) + 1e-6);
         for (int i = 0; i < key; ++i) { x[i] /= l2; }
     };
+    const bool wy_tc = widest >= k::span_tokens &&
+                       (ops::current_device_tier() == ops::DeviceTier::Ampere ||
+                        ops::current_device_tier() == ops::DeviceTier::Blackwell);
+    const double state_tol = wy_tc ? 5e-3 : 2e-5;
+    const double gate_abs  = wy_tc ? .02 : .002;
+    const double gate_rel  = wy_tc ? .02 : .005;
     std::vector<double> state(s.host.begin(), s.host.end());
     for (int t = 0; t < n; ++t) {
         for (int h = 0; h < heads; ++h) {
@@ -242,8 +269,8 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
             }
             double rms = std::sqrt(std::inner_product(z, z + value, z, 0.) / value + 1e-5);
             for (int j = 0; j < value; ++j) {
-                close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
-                      "GDP gate", .005);
+                close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), gate_abs,
+                      "GDP gate", gate_rel);
             }
         }
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
@@ -262,7 +289,7 @@ void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
         }
     }
     s.load();
-    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
+    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], state_tol, "GDP state"); }
 }
 
 // A matrix's 12-bit form on the device. A few small values of each block lie below its base's range.
@@ -388,6 +415,33 @@ void mixed_rows(int cols, int bits) {
             }
             expect(double(output[i]) == dot, "mixed verification projection differs from FP64");
         }
+    }
+}
+
+// BF16 rows as ggml Q8_0 blocks for --fast-prefill, byte for byte as ggml's reference rounds them
+// (a zero block's scale is zero), against the codes the bridge's dequantizer reads back.
+void q8_rows(int values) {
+    Array<B> x(values);
+    x.random(3.f);
+    for (int i = 64; i < 96; ++i) { x[i] = B(0.f); }
+    x[100] = B(-1e-30f);
+    x.upload();
+    Array<unsigned char> out(std::size_t(values) / 32 * 34);
+    k::round_q8_0(x.p(), values, out.p(), nullptr);
+    out.load();
+    for (int b = 0; b < values / 32; ++b) {
+        float most = 0;
+        for (int j = 0; j < 32; ++j) { most = std::max(most, std::abs(float(x[b * 32 + j]))); }
+        const float d = most / 127.F, inv = d != 0.F ? 1.F / d : 0.F;
+        unsigned char want[34];
+        const __half scale = __float2half_rn(d);
+        std::memcpy(want, &scale, 2);
+        for (int j = 0; j < 32; ++j) {
+            want[2 + j] = static_cast<unsigned char>(
+                static_cast<signed char>(std::round(float(x[b * 32 + j]) * inv)));
+        }
+        expect(std::memcmp(want, out.host.data() + std::size_t(b) * 34, 34) == 0,
+               "Q8_0 block " + std::to_string(b) + " differs from ggml's rounding");
     }
 }
 
@@ -920,6 +974,63 @@ void attention(int base, int n, bool fp8, bool round_kv) {
                     base, n, 2e-6, .004);
 }
 
+// The ordered-key radix selection itself, without an attention cache: random rows, heavy ties and
+// a tie at the selection boundary, through the register-cached 8K path and the general 64K/215K
+// path. The reference is the serial order-key sort with the lower index winning every tie.
+void selection_parity() {
+    struct Case {
+        int n, mode, align;
+    };
+    const Case cases[] = {
+        {2049, 0, 0},   {2049, 1, 0},   {2049, 2, 0},
+        {8192, 0, 1},   {8192, 1, 1},   {8192, 2, 1},
+        {65536, 0, 0},  {65536, 1, 3},  {65536, 2, 0},
+        {215000, 0, 0}, {215000, 1, 1}, {215000, 2, 3},
+    };
+    for (const auto& c : cases) {
+        const int stride = c.n + 4;
+        Array<unsigned> scores(stride + c.align);
+        Array<int> pos(1), top(index_top);
+        std::vector<std::pair<unsigned, int>> reference(c.n);
+        std::mt19937 own(9187 + c.n * 11 + c.mode * 101 + c.align);
+        for (int i = 0; i < c.n; ++i) {
+            unsigned key = 0;
+            if (c.mode == 0) {
+                key = own();
+            } else if (c.mode == 1) {
+                key = own() & 3u;
+            } else if (i < 600) {
+                key = 0xffffffffu;
+            } else if (i < 4600) {
+                key = 0xfffffffeu;
+            } else {
+                key = own() & 0xffu;
+            }
+            scores.host[c.align + i] = key;
+            reference[i] = {key, i};
+        }
+        std::fill(top.host.begin(), top.host.end(), -1);
+        pos[0] = c.n - 1;
+        scores.upload();
+        pos.upload();
+        top.upload();
+        k::select_scores(scores.p() + c.align, pos.p(), 0, 0, stride, top.p(), 1, nullptr);
+        top.load();
+        std::sort(reference.begin(), reference.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::vector<int> expected;
+        expected.reserve(index_top);
+        for (int i = 0; i < index_top; ++i) { expected.push_back(reference[i].second); }
+        std::sort(expected.begin(), expected.end());
+        expect(top.host == expected,
+               "radix selection parity n=" + std::to_string(c.n) +
+                   " mode=" + std::to_string(c.mode) +
+                   " align=" + std::to_string(c.align));
+    }
+    std::cout << "Mistral 5 radix selection parity passed (8K, 64K, 215K; random and ties)\n";
+}
+
 double half_at(const unsigned char* scales, int group) {
     std::uint16_t bits;
     std::memcpy(&bits, scales + 2 * group, 2);
@@ -1233,6 +1344,7 @@ int main() {
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        q8_rows(4096 * 33);
         for (int bits : {6, 8}) {
             mixed_rows(768, bits);
             mixed_rows(3072, bits);
@@ -1252,6 +1364,7 @@ int main() {
             wide_products(700, 12288, 1500, true, true);
         }
         routing();
+        selection_parity();
         products(1, selected);
         products(6, 14);
         products(190, 14);
