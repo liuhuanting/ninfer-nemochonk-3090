@@ -149,6 +149,8 @@ struct ExpertDeliveryStats {
     std::uint64_t ahead_needed = 0, ahead_issued = 0, ahead_landed = 0;
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
+    std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
+    float tier_cost_ratio = 1;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -169,6 +171,9 @@ struct ExpertDeliveryStats {
     now.lent_admissions -= start.lent_admissions;
     now.lent_evictions -= start.lent_evictions;
     now.read_bytes -= start.read_bytes;
+    now.ram_miss_count -= start.ram_miss_count;
+    now.file_miss_count -= start.file_miss_count;
+    now.miss_read_bytes -= start.miss_read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
     now.ahead_asked -= start.ahead_asked;
@@ -200,6 +205,10 @@ struct ExpertDeliveryStats {
     a.lent_admissions += b.lent_admissions;
     a.lent_evictions += b.lent_evictions;
     a.read_bytes += b.read_bytes;
+    a.ram_miss_count += b.ram_miss_count;
+    a.file_miss_count += b.file_miss_count;
+    a.miss_read_bytes += b.miss_read_bytes;
+    if (b.requests) a.tier_cost_ratio = b.tier_cost_ratio;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
     a.ahead_asked += b.ahead_asked;

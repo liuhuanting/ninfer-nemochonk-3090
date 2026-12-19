@@ -179,6 +179,8 @@ struct ExpertResidencyStats {
     std::uint64_t miss_requests        = 0;
     std::uint64_t miss_service_ns      = 0;
     std::uint64_t miss_read_bytes      = 0;
+    std::uint64_t ram_miss_count = 0, file_miss_count = 0;
+    float tier_cost_ratio = 1;
     std::uint64_t miss_read_ns         = 0;
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;

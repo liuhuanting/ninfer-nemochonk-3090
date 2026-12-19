@@ -792,6 +792,11 @@ struct ExpertDelivery::Impl {
             layer_pools.push_back(layer.pool);
         }
         tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const auto& source = layers[li].source.experts;
+            for (std::size_t e = 0; e < source.size(); ++e)
+                tier->backing(li, int(e), on_file(source[e]));
+        }
         set_free();
         if (disk && !direct) {
             round_staging = std::make_unique<PinnedHostBuffer>(
@@ -1186,7 +1191,7 @@ struct ExpertDelivery::Impl {
                 const auto key =
                     slot.layer < 0
                         ? std::tuple{0, 0.0F, std::uint64_t(0)}
-                        : std::tuple{1, tier->count(std::size_t(slot.layer), slot.expert),
+                        : std::tuple{1, tier->priority(std::size_t(slot.layer), slot.expert),
                                      slot.used};
                 if (best < 0 || key < best_key) {
                     best     = l;
@@ -1875,6 +1880,7 @@ struct ExpertDelivery::Impl {
             delta.cpu_pairs += std::uint64_t(n);
             work_done += ExpertSplit::cpu_work(megabytes(li), n);
         }
+        tier->observe(ExpertTier::Service::Cpu, microseconds / double(cpu.size()));
         delta.cpu_experts += cpu.size();
         delta.read_bytes += file_bytes;
         if (options.cpu.balance) { split.computed(work_done, microseconds + read_us); }
@@ -1884,6 +1890,10 @@ struct ExpertDelivery::Impl {
     // delivery copies: a service stuck outside its watched waits shows which CUDA work it began.
     void step(const char* by_kernel, const char* by_engine) noexcept {
         handshake->phase(copy_kernel ? by_kernel : by_engine);
+    }
+
+    static bool on_file(const std::vector<ExpertBlob>& blobs) {
+        return std::any_of(blobs.begin(), blobs.end(), [](const auto& b) { return !b.pinned; });
     }
 
     void serve(const CudaHostHandshake::Request& request) {
@@ -1960,6 +1970,9 @@ struct ExpertDelivery::Impl {
         for (int e = 0; e < experts; ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             ++delta.misses;
+            const bool file = on_file(layer.source.experts[std::size_t(e)]);
+            ++(file ? delta.file_miss_count : delta.ram_miss_count);
+            if (!wide) tier->backing(li, e, file, call_cpu[std::size_t(e)] != 0);
             if (call_cpu[std::size_t(e)]) { continue; }
             const auto s = layer.slot_of[std::size_t(e)];
             if (s >= 0 && !slots[std::size_t(s)].pending) {
@@ -2072,6 +2085,15 @@ struct ExpertDelivery::Impl {
         }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
+        delta.miss_read_bytes = delta.read_bytes;
+        // Sample only homogeneous demand transfers. Exclude speculative reads,
+        // resident bank hits and mixed CPU/DMA batches from the DMA estimate.
+        if (!wide && cpu.empty() && delta.copied_bytes && !delta.bank_reuses &&
+            (!delta.file_miss_count || !delta.ram_miss_count) && delta.misses) {
+            tier->observe(delta.read_bytes ? ExpertTier::Service::File : ExpertTier::Service::Ram,
+                          1e6 * delta.service_seconds / double(delta.misses));
+        }
+        delta.tier_cost_ratio = tier->ratio();
         add(delta);
     }
 
@@ -2360,7 +2382,7 @@ struct ExpertDelivery::Impl {
             // when a growing context takes back the extra slots.
             const bool locked = options.lock_primed &&
                                 tier->state(li, slot.expert) == ExpertTier::State::Pending;
-            return std::tuple{locked, tier->count(li, slot.expert),
+            return std::tuple{locked, tier->priority(li, slot.expert),
                               layers[li].total[std::size_t(slot.expert)]};
         };
         for (std::size_t p = 0; p < pools.size(); ++p) {

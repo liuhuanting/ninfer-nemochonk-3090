@@ -557,6 +557,7 @@ struct Executor::Impl {
             // Nano's cache halves its counts every four decode passes where the other families keep
             // 95% of them, so a reply's routes displace a long prompt's sooner (upstream PR #1020).
             transport.tier.decay    = 0.5F;
+            transport.tier.cost_aware = true;
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
             // A growing cache's next positions come from the headroom before the expert cache has

@@ -1410,6 +1410,22 @@ int alignment(DeviceContext& device) {
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        ExpertTier policy({4}, {0}, {.cost_aware = true});
+        policy.observe(ExpertTier::Service::Ram, 260);
+        policy.observe(ExpertTier::Service::File, 1560);
+        policy.backing(0, 0, true);
+        policy.set(0, 0, ExpertTier::State::Held);
+        policy.set(0, 1, ExpertTier::State::Held);
+        policy.set(0, 2, ExpertTier::State::Pending);
+        policy.route(0, 0, 5);
+        policy.route(0, 1, 6);
+        policy.route(0, 3, 14);
+        const auto swaps = policy.settle();
+        if (swaps.size() != 1 || swaps[0].out != 1 || swaps[0].in != 3) return 1;
+        const unsigned char busy[]{1, 1, 0, 0};
+        if (policy.admission_victim(0, 3, 100, busy).expert >= 0) return 1;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) { return 77; }
     try {
