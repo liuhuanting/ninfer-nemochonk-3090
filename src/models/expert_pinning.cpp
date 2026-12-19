@@ -64,18 +64,22 @@ ExpertBlob stored_expert_blob(const artifact::Reader& reader,
     ExpertBlob blob;
     blob.bytes     = run.bytes;
     blob.zero_tail = zero_tail;
+    // The immutable file address first: a pinned run keeps it in `origin`, so a movable pin can
+    // later give its host bytes to another expert without losing where its own payload lives.
+    const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
+    std::vector<ExpertExtent> origin;
+    for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
+        origin.push_back({segment.file_index, segment.file_offset, segment.bytes});
+    }
     if (const std::byte* pinned = backing.pinned_bytes(run.object, run.begin, run.bytes)) {
         blob.pinned        = pinned;
         blob.pinned_device = backing.pinned_device_alias(pinned, std::size_t(run.bytes));
         blob.pinned_region =
             reinterpret_cast<std::uintptr_t>(backing.pinned_registration(pinned));
+        blob.origin = std::move(origin);
         return blob;
     }
-    const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
-    for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
-        (blob.pinned ? blob.origin : blob.extents)
-            .push_back({segment.file_index, segment.file_offset, segment.bytes});
-    }
+    blob.extents = std::move(origin);
     return blob;
 }
 

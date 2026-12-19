@@ -2069,7 +2069,10 @@ struct ExpertDelivery::Impl {
         // are issued, so a pass's round does not hold them back; the call's tables, uploaded
         // after it, carry the round's evictions before any later layer runs.
         const auto learn = [&] {
-            if (wide || prompting) { return; }
+            // A prompt's narrow tail chunks still teach the tier: freezing every count for the
+            // whole prompt (Wave 1) left long prefills re-missing the same experts chunk after
+            // chunk and starved the idle exchange's route totals.
+            if (wide) { return; }
             if (settle_pending) {
                 // The first narrow call after a prompt: every swap its routes call for.
                 settle_pending = false;
@@ -2182,7 +2185,11 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        if (!prompting && options.top_k != 0 && pool_of(li).count != 0) {
+        // Every wide chunk joins its routes, prompt phase or not: holding them back until the
+        // prompt ended (Wave 1) kept fill-ahead ordering and promotions on the boot profile for
+        // tens of chunks, which halved long-prefill throughput. prompt_phase(false) still
+        // re-applies the final chunk's histogram as the decode warm start.
+        if (options.top_k != 0 && pool_of(li).count != 0) {
             std::lock_guard lock(mutex);
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
@@ -2687,11 +2694,17 @@ std::size_t ExpertDelivery::idle_rebalance() {
     }
     std::sort(cold.begin(), cold.end());
     std::sort(hot.begin(), hot.end());
-    std::size_t done = 0;
+    // Hottest candidate against coldest victim, each list advancing on its own: a pool or
+    // geometry mismatch skips only the candidate, never the victim it could not take. The
+    // net-gain gate compares windowed recents (routes since the last idle cycle, halved each
+    // cycle), so a session-hot expert only needs a clear margin over a session-cold lock --
+    // the old 2x gate on since-prime totals, where locked profile experts stay hot forever,
+    // never fired once.
+    std::size_t done = 0, next_cold = 0;
     for (const auto& [negative, h, in] : hot) {
-        if (done == 32 || done + p.swaps_done == 64 || done == cold.size()) break;
-        const auto [score, c, out] = cold[done];
-        if (-negative < 2 * score + 4) break;
+        if (done == 32 || done + p.swaps_done == 64 || next_cold == cold.size()) break;
+        const auto [score, c, out] = cold[next_cold];
+        if (-negative < 1.25 * score + 8) break;
         auto& src = p.layers[h];
         auto& dst = p.layers[c];
         if (src.pool != dst.pool) continue;
@@ -2699,6 +2712,7 @@ std::size_t ExpertDelivery::idle_rebalance() {
         auto& b = dst.source.experts[out];
         if (!std::equal(a.begin(), a.end(), b.begin(), b.end(),
                         [](const auto& x, const auto& y) { return x.bytes == y.bytes; })) continue;
+        ++next_cold;
         exchange_verified_pins(a, b, [&](bool promote, std::size_t j, void* host) {
             const int slot = promote ? src.slot_of[in] : dst.slot_of[out];
             CUDA_CHECK(ninfer::copy_and_wait(host, p.slot_blob(slot, j), a[j].bytes,
