@@ -129,6 +129,7 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
     void reset(std::uint32_t sequence);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
