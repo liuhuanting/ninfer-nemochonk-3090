@@ -24,6 +24,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
+#include "runtime/contract/lookup_gate.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
@@ -191,6 +192,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    runtime::LookupGate lookup_gate;       // whether its lookup rounds pay (lookup_gate.h)
 };
 
 template<class Instance>
@@ -254,23 +256,12 @@ struct SequenceCore<Instance>::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
-    // The miss-cost gate for context-lookup rounds: EMAs of accepted drafts a round, of a
-    // plain step's seconds and delivery misses a token, of a round's extra misses, and of
-    // the file share of misses (priced by the tier's live cost ratio over a RAM miss).
-    // Lookup proposals run only while G_d = accepted * plain_seconds - extra_misses *
-    // miss_cost stays positive. Verification is untouched, so the gate trades speed only.
-    struct LookupGate {
-        bool open           = true;
-        double accepted     = 0; // accepted drafts a lookup round
-        double plain_seconds = 0; // a plain step's seconds a committed token
-        double plain_misses  = 0; // a plain step's delivery misses a committed token
-        double extra_misses  = 0; // a lookup round's misses over its tokens' plain share
-        double file_share    = 0;
-        std::uint64_t rounds = 0, plain_steps = 0, closed_steps = 0;
-    } lookup_gate;
-    static double ema(double current, double sample) {
-        return current == 0 ? sample : current + (sample - current) / 8;
-    }
+    // Plain-step costs every request's lookup gate prices against (lookup_gate.h): EMAs
+    // of seconds and delivery misses a committed token, and of the file share of misses.
+    struct PlainCost {
+        double seconds = 0, misses = 0, file_share = 0;
+        std::uint64_t steps = 0;
+    } plain_cost;
     // With --adaptive-mtp, the drafter's drafts a round proposes, 1..model_drafts. Each request
     // verifies every draft its floor and budget leave: a plan that verified fewer of the drafts
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
@@ -2232,9 +2223,6 @@ struct SequenceCore<Instance>::Impl {
         ExpertDeliveryStats gate_before{};
         const bool gate_sampling = lookup_drafts != 0;
         if (gate_sampling) { gate_before = instance.executor->expert_stats(); }
-        const bool lookup_allowed = lookup_gate.open || lookup_gate.rounds < 8 ||
-                                    lookup_gate.plain_steps < 4;
-        if (!lookup_allowed) { ++lookup_gate.closed_steps; }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gate_from;
         if (gate_sampling) {
             for (const Slot& slot : slots) {
@@ -2262,11 +2250,14 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                auto& gate = request->lookup_gate;
+                const std::uint32_t allowed = gate.width(lookup_steps);
+                if (!gate.open && allowed == 0) { gate.observe_closed(); }
                 const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                    std::min<std::uint32_t>(allowed, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found =
-                    room != 0 && lookup_allowed ? lookup(*request, room, proposal.data()) : 0;
+                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2385,61 +2376,68 @@ struct SequenceCore<Instance>::Impl {
         if (gate_sampling && step_seconds > 0) {
             const auto gate_after = instance.executor->expert_stats();
             std::size_t tokens    = 0;
-            std::uint64_t accepted = 0;
             for (const auto& [request, before] : gate_from) {
                 tokens += request->generated.size() > before
                               ? request->generated.size() - before
                               : 0;
             }
-            const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
-                                            [](char l) { return l != 0; }) &&
-                                !speculative.empty();
             const double misses = double(gate_after.misses - gate_before.misses);
             const double file   = double(gate_after.file_miss_count - gate_before.file_miss_count);
             const double ram    = double(gate_after.ram_miss_count - gate_before.ram_miss_count);
             if (file + ram > 0) {
-                lookup_gate.file_share = ema(lookup_gate.file_share, file / (file + ram));
+                plain_cost.file_share =
+                    runtime::LookupGate::ema(plain_cost.file_share, file / (file + ram));
             }
+            const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
+                                            [](char l) { return l != 0; }) &&
+                                !speculative.empty();
             if (looked) {
                 for (std::size_t j = 0; j < speculative.size(); ++j) {
                     if (!looked_up[j]) { continue; }
-                    for (const auto& [request, before] : gate_from) {
-                        if (request == speculative[j] && request->generated.size() > before) {
-                            accepted += request->generated.size() - before - 1;
+                    for (auto& [request, before] : gate_from) {
+                        if (request == speculative[j]) {
+                            const std::size_t committed =
+                                request->generated.size() > before
+                                    ? request->generated.size() - before
+                                    : 0;
+                            request->lookup_gate.observe_round(
+                                committed ? double(committed - 1) : 0.0, step_seconds);
                         }
                     }
                 }
-                lookup_gate.accepted = ema(lookup_gate.accepted, double(accepted));
-                lookup_gate.extra_misses = ema(
-                    lookup_gate.extra_misses,
-                    std::max(0.0, misses - lookup_gate.plain_misses * double(tokens)));
-                ++lookup_gate.rounds;
             } else if (!batch.empty() && speculative.empty() && tokens != 0) {
-                lookup_gate.plain_seconds =
-                    ema(lookup_gate.plain_seconds, step_seconds / double(tokens));
-                lookup_gate.plain_misses =
-                    ema(lookup_gate.plain_misses, misses / double(tokens));
-                ++lookup_gate.plain_steps;
+                plain_cost.seconds = runtime::LookupGate::ema(
+                    plain_cost.seconds, step_seconds / double(tokens));
+                plain_cost.misses = runtime::LookupGate::ema(
+                    plain_cost.misses, misses / double(tokens));
+                ++plain_cost.steps;
             }
-            if (lookup_gate.rounds >= 8 && lookup_gate.plain_steps >= 4) {
+            if (plain_cost.seconds > 0) {
                 // A RAM miss's measured PCIe service on this class of box; a file miss
-                // costs the tier's live ratio of it.
+                // costs the tier's live ratio of it. The prediction stands in only until
+                // a request's first measured round (LookupGate::gain).
                 constexpr double kRamMissSeconds = 260e-6;
                 const double miss_cost =
                     kRamMissSeconds *
-                    (1 + lookup_gate.file_share * (double(gate_after.tier_cost_ratio) - 1));
-                const double gain = lookup_gate.accepted * lookup_gate.plain_seconds -
-                                    lookup_gate.extra_misses * miss_cost;
-                const bool open = lookup_gate.open ? gain > 0
-                                                   : gain > 0.25 * lookup_gate.plain_seconds;
-                if (open != lookup_gate.open) {
-                    lookup_gate.open = open;
-                    std::fprintf(stderr,
-                                 "lookup gate %s: G_d=%.3f ms (accepted %.2f, plain %.3f "
-                                 "ms/tok, extra misses %.1f, miss %.3f ms, file share %.2f)\n",
-                                 open ? "open" : "closed", gain * 1e3, lookup_gate.accepted,
-                                 lookup_gate.plain_seconds * 1e3, lookup_gate.extra_misses,
-                                 miss_cost * 1e3, lookup_gate.file_share);
+                    (1 + plain_cost.file_share * (double(gate_after.tier_cost_ratio) - 1));
+                const double predicted_round =
+                    plain_cost.seconds + lookup_steps * plain_cost.misses * miss_cost;
+                for (auto& [request, before] : gate_from) {
+                    auto& gate = request->lookup_gate;
+                    if (gate.reprice(plain_cost.seconds, predicted_round,
+                                     lookup_steps / 2.0)) {
+                        std::fprintf(stderr,
+                                     "lookup gate %s (request %llu): G=%.3f ms (accepted "
+                                     "%.2f, round %.3f ms, plain %.3f ms/tok, miss %.3f "
+                                     "ms, file share %.2f)\n",
+                                     gate.open ? "open" : "closed",
+                                     static_cast<unsigned long long>(request->id),
+                                     gate.gain(plain_cost.seconds, predicted_round,
+                                               lookup_steps / 2.0) * 1e3,
+                                     gate.accepted, gate.round_seconds * 1e3,
+                                     plain_cost.seconds * 1e3, miss_cost * 1e3,
+                                     plain_cost.file_share);
+                    }
                 }
             }
         }

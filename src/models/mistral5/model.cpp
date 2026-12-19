@@ -205,9 +205,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             std::optional<std::uint64_t> expert_cache_bytes,
                             std::uint32_t max_context, std::uint32_t prefill_chunk,
                             int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
-                            bool host_embedding, bool expert_rans,
-                            const std::filesystem::path& rans_cache, DeviceContext& device,
-                            const StartupObserver* observer) {
+                            bool host_embedding, std::uint32_t lookup_tokens,
+                            bool expert_rans, const std::filesystem::path& rans_cache,
+                            DeviceContext& device, const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -575,8 +575,17 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             const std::uint64_t kFixed =
                 (4808ULL << 20) - std::min<std::uint64_t>(reclaim, 4808ULL << 20);
             constexpr std::uint64_t kStateBytesPerToken = 5248;
+            // A verification round keeps the recurrent state after each of its tokens
+            // (the executor's trail): lookup rounds at the automatic width hold that
+            // many snapshots beside the cache this estimate sizes.
+            const std::uint64_t recurrent_bytes =
+                (std::uint64_t(kernels::state_values) * sizeof(float) +
+                 std::uint64_t(kernels::history) * sizeof(kernels::B)) *
+                    std::uint64_t(out.recurrent) +
+                (mtp ? std::uint64_t(hidden) * sizeof(kernels::B) : 0);
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
-                                        (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
+                                        (mtp ? (64ULL << 20) + 1280ULL * max_context : 0) +
+                                        std::uint64_t(lookup_tokens) * recurrent_bytes;
             assumed = free > planned + after ? free - planned - after : 0;
             std::fprintf(stderr,
                          "Mistral 5: pinning assumes a %.0f MiB expert cache (%.0f MiB free, "

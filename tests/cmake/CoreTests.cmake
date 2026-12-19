@@ -56,6 +56,10 @@ ninfer_add_test(ninfer_mxfp4_rans_test STANDALONE
   LIBRARIES ninfer_core)
 set_tests_properties(ninfer_mxfp4_rans_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_lookup_gate_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_lookup_gate.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_vmm_graph_remap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_graph_remap.cu"
   LIBRARIES ninfer_core CUDA::cuda_driver)

@@ -125,12 +125,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         options.expert_residency == ExpertResidency::Device ? 8192U : 2048U;
     const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
                                    std::max(256U, options.max_context)});
+    const std::uint32_t lookup_tokens = lookup_round_width(
+        spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Mistral 5 Nano");
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
                       hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
                       ceiling, options.dense_bits, options.lm_head_q6, mtp, draft_head,
                       options.enable_vision,
                       options.embedding_residency == EmbeddingResidency::Host,
-                      hybrid.expert_rans, hybrid.rans_cache, device,
+                      lookup_tokens, hybrid.expert_rans, hybrid.rans_cache, device,
                       &options.startup_observer);
     device.synchronize();
     materialize.complete();
@@ -175,8 +177,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                           "Mistral 5 Nano");
+    run.lookup_tokens = lookup_tokens;
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.holds       = options.structured_output;
