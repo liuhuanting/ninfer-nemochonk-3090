@@ -627,6 +627,11 @@ struct Executor::Impl {
             layer.aliases = bank.delivery.aliases;
             layer.experts.assign(bank.delivery.experts.begin() + first,
                                  bank.delivery.experts.begin() + last);
+            // One executor owns the pin layout for this model's lifetime.
+            if (options.sequences == 1 && options.expert_lock && ranges.empty())
+                for (auto& expert : layer.experts)
+                    for (auto& blob : expert)
+                        blob.movable_pin = const_cast<void*>(blob.pinned);
             sources.push_back(std::move(layer));
         }
         return sources;
@@ -1804,6 +1809,15 @@ cudaStream_t Executor::head_stream() const { return impl_->stream; }
 void Executor::check_experts() const {
     if (impl_->delivery) { impl_->delivery->check(); }
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) { impl_->peers[r].delivery->check(); }
+}
+
+void Executor::prompt_phase(bool active) {
+    if (impl_->delivery && options().sequences == 1)
+        impl_->delivery->prompt_phase(active);
+}
+void Executor::idle_rebalance() {
+    if (impl_->delivery && options().sequences == 1 && impl_->ranges.empty())
+        impl_->delivery->idle_rebalance();
 }
 
 ExpertDeliveryStats Executor::expert_stats() const {

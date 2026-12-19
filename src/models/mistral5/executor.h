@@ -65,6 +65,8 @@ public:
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
+    void prompt_phase(bool active);
+    void idle_rebalance();
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description

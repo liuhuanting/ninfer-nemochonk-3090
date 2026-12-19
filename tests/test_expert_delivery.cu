@@ -1,6 +1,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
+#include "core/expert_pin_exchange.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
@@ -1411,6 +1412,22 @@ int alignment(DeviceContext& device) {
 
 int main(int argc, char** argv) {
     {
+        unsigned char pin = 7;
+        std::vector<ExpertBlob> a(1), b(1);
+        a[0].bytes = b[0].bytes = 1;
+        a[0].origin = {{0, 5, 1}};
+        b[0].extents = {{0, 6, 1}};
+        auto fetch = [](bool hot, std::size_t, void* p) {
+            *static_cast<unsigned char*>(p) = hot ? 7 : 9;
+        };
+        try {
+            exchange_verified_pins(a, b, fetch);
+            return 1;
+        } catch (const std::invalid_argument&) {}
+        a[0].pinned = a[0].movable_pin = &pin;
+        exchange_verified_pins(a, b, fetch);
+        if (pin != 9 || a[0].pinned || a[0].extents.at(0).offset != 5 ||
+            b[0].pinned != &pin || b[0].origin.at(0).offset != 6) return 1;
         ExpertTier policy({4}, {0}, {.cost_aware = true});
         policy.observe(ExpertTier::Service::Ram, 260);
         policy.observe(ExpertTier::Service::File, 1560);

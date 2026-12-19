@@ -680,6 +680,9 @@ struct SequenceCore<Instance>::Impl {
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
                 worked = step();
+                if constexpr (requires { instance.executor->idle_rebalance(); }) {
+                    if (worked && !any_active()) instance.executor->idle_rebalance();
+                }
                 check_progress();
             } catch (...) { fail_engine(std::current_exception()); }
             publish_stats();
@@ -1156,12 +1159,16 @@ struct SequenceCore<Instance>::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
+                if constexpr (requires { instance.executor->prompt_phase(true); })
+                    instance.executor->prompt_phase(true);
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
+        if constexpr (requires { instance.executor->prompt_phase(false); })
+            instance.executor->prompt_phase(false);
         decode_step();
         return true;
     }

@@ -1,4 +1,5 @@
 #include "core/expert_delivery.h"
+#include "core/expert_pin_exchange.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/cuda_host_handshake.h"
@@ -276,6 +277,9 @@ struct ExpertDelivery::Impl {
         std::int64_t successor = -1;
         std::vector<std::uint64_t> total; // the narrow calls' routes of each expert
         bool cpu = false;                 // the family computes its experts on the CPU
+        std::vector<std::uint32_t> last_prompt;
+        std::vector<std::uint64_t> previous;
+        std::vector<double> recent;
         // Where each expert's entries point besides a cache slot: the lent slot holding it, and
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
@@ -463,6 +467,8 @@ struct ExpertDelivery::Impl {
     bool previous_wide          = false;
     // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
     bool settle_pending         = false;
+    bool prompting = false;
+    std::size_t swaps_done = 0;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
     bool call_wide              = false;
@@ -595,6 +601,10 @@ struct ExpertDelivery::Impl {
                                         checked_add(checked_mul(count, layer.stride.back()), tail[b]));
             }
             layer.slot_of.assign(count, -1);
+            if (options.tier.cost_aware) {
+                layer.recent.resize(count);
+                layer.previous.resize(count);
+            }
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
             const auto bytes = count * spec.aliases.size() * sizeof(void*);
@@ -1921,6 +1931,8 @@ struct ExpertDelivery::Impl {
             }
         }
         delta.routes = routes;
+        if (prompting)
+            layer.last_prompt.assign(call_count.begin(), call_count.begin() + experts);
         const bool wide = 2 * routes >= std::uint32_t(experts);
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
@@ -2020,7 +2032,7 @@ struct ExpertDelivery::Impl {
         // are issued, so a pass's round does not hold them back; the call's tables, uploaded
         // after it, carry the round's evictions before any later layer runs.
         const auto learn = [&] {
-            if (wide) { return; }
+            if (wide || prompting) { return; }
             if (settle_pending) {
                 // The first narrow call after a prompt: every swap its routes call for.
                 settle_pending = false;
@@ -2116,7 +2128,7 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        if (options.top_k != 0 && pool_of(li).count != 0) {
+        if (!prompting && options.top_k != 0 && pool_of(li).count != 0) {
             std::lock_guard lock(mutex);
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
@@ -2566,6 +2578,84 @@ void ExpertDelivery::drain() {
     impl_->quiesce();
     impl_->check();
 }
+void ExpertDelivery::prompt_phase(bool active) {
+    auto& p = *impl_;
+    if (!p.options.tier.cost_aware || p.prompting == active) return;
+    drain();
+    std::lock_guard lock(p.mutex);
+    p.prompting = active;
+    for (std::size_t l = 0; l < p.layers.size(); ++l) {
+        auto& histogram = p.layers[l].last_prompt;
+        if (!active && !histogram.empty()) {
+            p.tier->prompt(l, histogram, float(p.options.top_k));
+            p.settle_pending = true;
+        }
+        histogram.clear();
+    }
+}
+
+std::size_t ExpertDelivery::idle_rebalance() {
+    auto& p = *impl_;
+    prompt_phase(false);
+    if (!p.options.lock_primed || !p.options.tier.cost_aware || !p.files) return 0;
+    drain();
+    std::lock_guard lock(p.mutex);
+    if (p.swaps_done >= 64 || p.released || p.all_resident) return 0;
+    // Exchange lock status only after a demand admission already put the
+    // candidate in VRAM. Both slots stay at their original addresses. Never
+    // relabel a queued, lent, or still landing copy as a permanent lock.
+    using Choice = std::tuple<double, std::size_t, int>;
+    std::vector<Choice> cold, hot;
+    for (std::size_t l = 0; l < p.layers.size(); ++l) {
+        auto& layer = p.layers[l];
+        for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
+            const auto total = layer.total[e];
+            const auto recent = layer.recent[e] = layer.recent[e] * .5 +
+                double(total - std::min(total, layer.previous[e]));
+            layer.previous[e] = total;
+            const int s = layer.slot_of[e];
+            if (s < 0 || p.slots[s].pending) continue;
+            const auto& blobs = layer.source.experts[e];
+            if (p.tier->state(l, int(e)) == ExpertTier::State::Pending) {
+                if (std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
+                        return !b.pinned && !b.extents.empty();
+                    })) cold.emplace_back(recent, l, int(e));
+            } else if (recent >= 4 && std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
+                           return b.movable_pin && !b.origin.empty();
+                       })) hot.emplace_back(-recent, l, int(e));
+        }
+    }
+    std::sort(cold.begin(), cold.end());
+    std::sort(hot.begin(), hot.end());
+    std::size_t done = 0;
+    for (const auto& [negative, h, in] : hot) {
+        if (done == 32 || done + p.swaps_done == 64 || done == cold.size()) break;
+        const auto [score, c, out] = cold[done];
+        if (-negative < 2 * score + 4) break;
+        auto& src = p.layers[h];
+        auto& dst = p.layers[c];
+        if (src.pool != dst.pool) continue;
+        auto& a = src.source.experts[in];
+        auto& b = dst.source.experts[out];
+        if (!std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                        [](const auto& x, const auto& y) { return x.bytes == y.bytes; })) continue;
+        exchange_verified_pins(a, b, [&](bool promote, std::size_t j, void* host) {
+            const int slot = promote ? src.slot_of[in] : dst.slot_of[out];
+            CUDA_CHECK(ninfer::copy_and_wait(host, p.slot_blob(slot, j), a[j].bytes,
+                                             cudaMemcpyDeviceToHost));
+        });
+        p.tier->backing(h, in, true);
+        p.tier->backing(c, out, false);
+        p.tier->set(h, in, ExpertTier::State::Pending);
+        p.tier->set(c, out, ExpertTier::State::Held);
+        ++done;
+    }
+    p.swaps_done += done;
+    if (done) std::fprintf(stderr, "expert delivery: idle lock swaps %zu, total %zu\n",
+                           done, p.swaps_done);
+    return done;
+}
+
 void ExpertDelivery::invalidate() {
     auto& p = *impl_;
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }

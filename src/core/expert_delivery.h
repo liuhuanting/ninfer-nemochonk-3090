@@ -37,6 +37,9 @@ struct ExpertBlob {
     // Zero bytes a kernel may read past the blob's end (whole K steps past a row's end decode the
     // following bytes as blocks of the same format, so they must be zeros or that format's data).
     std::uint64_t zero_tail = 0;
+    // Immutable file address retained while a movable pin owns this payload.
+    std::vector<ExpertExtent> origin;
+    void* movable_pin = nullptr;
 };
 struct ExpertAlias {
     std::size_t blob = 0;
@@ -309,6 +312,8 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
+    void prompt_phase(bool active);
+    std::size_t idle_rebalance();
     void invalidate();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency
