@@ -105,9 +105,9 @@ __global__ void __launch_bounds__(kWarps * 32)
         return;
     }
 
-    if (threadIdx.x < sizeof(header) / 4) {
-        reinterpret_cast<std::uint32_t*>(&header)[threadIdx.x] =
-            reinterpret_cast<const std::uint32_t*>(source)[threadIdx.x];
+    for (int i = int(threadIdx.x); i < int(sizeof(header) / 4); i += int(blockDim.x)) {
+        reinterpret_cast<std::uint32_t*>(&header)[i] =
+            reinterpret_cast<const std::uint32_t*>(source)[i];
     }
     __syncthreads();
     const std::uint32_t nseg =
@@ -157,6 +157,7 @@ __global__ void __launch_bounds__(kWarps * 32)
             my_scales[g * kMxfp4Lanes + lane] = std::uint8_t(s);
             out[(g * kMxfp4Lanes + lane) * kMxfp4BlockBytes] = std::uint8_t(s);
         }
+        __syncwarp();
         // Then the blocks: lanes 0..15 the low nibbles in byte order, 16..31 the high
         // nibbles, packed through one shuffle. The alphabet's ends ride in registers
         // (lane i holds end i, reloaded on a context switch) and the symbol search is
