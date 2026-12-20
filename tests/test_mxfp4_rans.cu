@@ -301,6 +301,26 @@ int gpu_tests(const std::vector<std::vector<std::uint8_t>>& real) {
             }
         }
     }
+    // Latency at narrow-call batch sizes: one launch's wall time by job count.
+    for (const std::uint32_t batch : {1u, 2u, 4u, 8u, 32u}) {
+        cudaEvent_t b0, b1;
+        CUDA_CHECK(cudaEventCreate(&b0));
+        CUDA_CHECK(cudaEventCreate(&b1));
+        constexpr int kTries = 50;
+        CUDA_CHECK(cudaEventRecord(b0));
+        for (int r = 0; r < kTries; ++r) {
+            mxfp4_rans_decode_gpu(static_cast<const Mxfp4RansJob*>(dev_jobs.p), batch,
+                                  segments, error_word, nullptr);
+        }
+        CUDA_CHECK(cudaEventRecord(b1));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        float bms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&bms, b0, b1));
+        std::printf("gpu rANS latency: batch %u -> %.1f us/launch\n", batch,
+                    double(bms) * 1000.0 / kTries);
+        CUDA_CHECK(cudaEventDestroy(b0));
+        CUDA_CHECK(cudaEventDestroy(b1));
+    }
     // Throughput: raw output bytes a second over repeated batched decodes.
     cudaEvent_t begin, end;
     CUDA_CHECK(cudaEventCreate(&begin));
