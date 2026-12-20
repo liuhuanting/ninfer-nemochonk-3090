@@ -533,13 +533,17 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                              {.experts = experts, .width = width, .input = latent, .gated = false});
     auto plan = std::move(binder).finish();
     std::optional<std::uint64_t> pinning_assumed;
-    if (expert_rans && placement == ExpertResidency::Host && host_bytes) {
-        // The compressed arena refills freed space with more experts either way; keep
-        // 512 MiB unpinned so long prefills keep page-cache and anon headroom instead of
-        // swapping (Wave 1 ended its validation at 459 MiB MemAvailable).
-        constexpr std::uint64_t kRansHeadroom = 512ULL << 20;
-        *host_bytes = *host_bytes > kRansHeadroom ? *host_bytes - kRansHeadroom : 0;
-        std::fprintf(stderr, "Mistral 5: NMR1 host budget %llu MiB (512 MiB headroom held)\n",
+    if (placement == ExpertResidency::Host && host_bytes) {
+        // Keep 512 MiB unpinned so long prefills keep page-cache and anon headroom instead
+        // of swapping (Wave 1 ended its validation at 459 MiB MemAvailable). The compressed
+        // arena refills freed space with more experts either way, and the raw path needs
+        // the same room: with --expert-rans off this reserve was skipped, and a ~215K
+        // prompt ran at 789 MiB MemAvailable with its expert reads fighting swap on the
+        // DRAM-less system drive.
+        constexpr std::uint64_t kHostHeadroom = 512ULL << 20;
+        *host_bytes = *host_bytes > kHostHeadroom ? *host_bytes - kHostHeadroom : 0;
+        std::fprintf(stderr, "Mistral 5: %shost budget %llu MiB (512 MiB headroom held)\n",
+                     expert_rans ? "NMR1 " : "",
                      static_cast<unsigned long long>(*host_bytes >> 20));
     }
     if (placement == ExpertResidency::Host) {

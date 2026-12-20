@@ -1,10 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace ninfer::models::mistral5 {
@@ -96,9 +99,54 @@ public:
         if (x != lower || p != end) throw std::runtime_error("invalid embedding row");
     }
     void gather(std::span<const std::int32_t> ids, std::uint16_t* dst) const {
-        for (auto id : ids) {
-            decode(std::size_t(id), dst);
-            dst += width;
+        // Rows decode independently (shared tables are read-only, outputs disjoint), so
+        // prompt staging splits across threads: serially this cost ~13 us a row on the
+        // executor thread that feeds the GPU. Small gathers (decode steps) keep the
+        // serial path and its latency.
+        const unsigned workers = ids.size() < 64
+                                     ? 1
+                                     : std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
+        if (workers == 1) {
+            for (auto id : ids) {
+                decode(std::size_t(id), dst);
+                dst += width;
+            }
+            return;
+        }
+        const auto part = [&](std::size_t from, std::size_t to) {
+            std::uint16_t* out = dst + from * width;
+            for (std::size_t i = from; i < to; ++i) {
+                decode(std::size_t(ids[i]), out);
+                out += width;
+            }
+        };
+        std::vector<std::thread> threads;
+        std::vector<std::exception_ptr> failures(workers);
+        try {
+            threads.reserve(workers - 1);
+            for (unsigned w = 1; w < workers; ++w) {
+                threads.emplace_back([&, w] {
+                    try {
+                        part(ids.size() * w / workers, ids.size() * (w + 1) / workers);
+                    } catch (...) {
+                        failures[w] = std::current_exception();
+                    }
+                });
+            }
+        } catch (...) {
+            // Fewer threads only slow the staging; this thread finishes the rest below.
+        }
+        try {
+            part(0, ids.size() * (threads.size() + 1) / workers);
+        } catch (...) {
+            failures[0] = std::current_exception();
+        }
+        for (auto& thread : threads) { thread.join(); }
+        if (threads.size() + 1 < workers) {
+            part(ids.size() * (threads.size() + 1) / workers, ids.size());
+        }
+        for (const auto& failure : failures) {
+            if (failure) { std::rethrow_exception(failure); }
         }
     }
 };
