@@ -80,7 +80,7 @@ struct Renorm {
 };
 
 __global__ void __launch_bounds__(kWarps * 32)
-    mxfp4_rans_decode(const Mxfp4RansJob* jobs, std::uint32_t blocks_per_job,
+    mxfp4_rans_decode_kernel(const Mxfp4RansJob* jobs, std::uint32_t blocks_per_job,
                       std::uint32_t* error) {
     extern __shared__ std::uint8_t shared_raw[];
     auto& tables = *reinterpret_cast<Tables*>(shared_raw);
@@ -205,11 +205,11 @@ void mxfp4_rans_decode_gpu(const Mxfp4RansJob* jobs, std::uint32_t count,
         max_segments == 0 ? 1 : (max_segments + kWarps - 1) / kWarps;
     static std::once_flag shared_once;
     std::call_once(shared_once, [] {
-        CUDA_CHECK(cudaFuncSetAttribute(mxfp4_rans_decode,
+        CUDA_CHECK(cudaFuncSetAttribute(mxfp4_rans_decode_kernel,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(sizeof(Tables))));
     });
-    mxfp4_rans_decode<<<count * blocks_per_job, kWarps * 32, sizeof(Tables), stream>>>(
+    mxfp4_rans_decode_kernel<<<count * blocks_per_job, kWarps * 32, sizeof(Tables), stream>>>(
         jobs, blocks_per_job, error);
     CUDA_CHECK(cudaGetLastError());
 }
