@@ -21,7 +21,7 @@ struct Tables {
     std::uint16_t scale_ends[256];
     std::uint16_t code_ends[5][16];
     std::uint8_t scale_lut[4096];
-    std::uint8_t code_lut[5][4096];
+    std::uint16_t code_lut[5][4096]; // symbol << 12 | (freq - 1)
     std::uint8_t scales[kWarps][4096]; // each warp's segment scales, for its contexts
     std::uint16_t renorm[kWarps][kChunk];
 };
@@ -133,8 +133,10 @@ __global__ void __launch_bounds__(kWarps * 32)
     }
     for (int c = 0; c < 5; ++c) {
         for (int i = int(threadIdx.x); i < 4096; i += int(blockDim.x)) {
+            const std::uint32_t sym = symbol_of(tables.code_ends[c], 16, std::uint32_t(i));
+            const std::uint32_t lo = sym ? tables.code_ends[c][sym - 1] : 0;
             tables.code_lut[c][i] =
-                std::uint8_t(symbol_of(tables.code_ends[c], 16, std::uint32_t(i)));
+                std::uint16_t((sym << 12) | (tables.code_ends[c][sym] - lo - 1));
         }
     }
     __syncthreads();
@@ -169,11 +171,11 @@ __global__ void __launch_bounds__(kWarps * 32)
         // nibbles, packed through one shuffle.
         for (std::uint32_t b = 0; b < kMxfp4Restart; ++b) {
             const int ctx = mxfp4_context(my_scales[b]);
-            const std::uint16_t* ends = tables.code_ends[ctx];
             const std::uint32_t slot = x & 4095;
-            const std::uint32_t s    = tables.code_lut[ctx][slot];
-            const std::uint32_t lo   = s ? ends[s - 1] : 0;
-            x = (x >> 12) * (ends[s] - lo) + slot - lo;
+            const std::uint32_t packed = tables.code_lut[ctx][slot];
+            const std::uint32_t s    = packed >> 12;
+            const std::uint32_t lo   = s ? tables.code_ends[ctx][s - 1] : 0;
+            x = (x >> 12) * ((packed & 4095) + 1) + slot - lo;
             renorm.take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
             if (lane < 16) {
