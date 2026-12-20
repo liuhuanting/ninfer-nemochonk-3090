@@ -127,12 +127,10 @@ struct FixedWorkspace {
 
 struct Sequence {
     std::uint32_t position{};
-    std::vector<std::int32_t> proposed;
+    std::uint32_t proposed{};
+    std::size_t trail_offset{};
     Caches kv;
     DeviceBuffer recurrence, checkpoint, image;
-    // The recurrent state after each token of the last verification but its final one, or before
-    // it.
-    DeviceBuffer trail;
     // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
     // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
     DeviceBuffer held;
@@ -283,11 +281,9 @@ struct Executor::Impl {
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     bool span_borrow                           = false;
-    // A verification keeps the state after each of its tokens, so that a round that rejects drafts
-    // takes the one after its last kept token. With many sequences it keeps only the state before
-    // the call (`replays`), and the kept tokens run again.
-    std::size_t trail_rows = 0;
-    bool replays           = false;
+    // One verification is live until commit. Its sequences use disjoint ranges, in input
+    // order, for all but their last states (which are already in recurrence).
+    DeviceBuffer verification_trail;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -330,10 +326,11 @@ struct Executor::Impl {
           growing(!m.banks.empty() && !options.expert_cache_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
-        if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
-            constexpr std::size_t kMost = std::size_t(1) << 30;
-            trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
-            replays    = trail_rows < drafts;
+        if (options.trail_rows) {
+            verification_trail = DeviceBuffer(std::size_t(options.trail_rows) * recurrent_bytes());
+            memory.trail_bytes = verification_trail.bytes;
+            memory.kv_bytes += memory.trail_bytes;
+            kv_fixed += memory.trail_bytes;
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
@@ -346,11 +343,10 @@ struct Executor::Impl {
                 s.kv.p     = s.kv.owned.p;
             }
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
-            if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
             if (options.holds) { s.held = DeviceBuffer(s.recurrence.bytes); }
-            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes +
+            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes +
                                s.held.bytes;
-            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes + s.held.bytes +
+            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.held.bytes +
                         (growing ? 0 : s.kv.bytes);
         }
         memory.kv_grows = growing;
@@ -1644,8 +1640,8 @@ struct Executor::Impl {
     // The trail a verification of `slot` writes.
     kernels::Trail trail(std::uint32_t slot) {
         auto& s = sequences.at(slot);
-        if (replays) { return {}; }
-        return {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
+        if (!verification_trail.p || s.proposed == 1) { return {}; }
+        return {static_cast<std::byte*>(verification_trail.p) + s.trail_offset, s.recurrence.bytes};
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
@@ -1685,7 +1681,7 @@ struct Executor::Impl {
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int staged = stage_rows(input);
         if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
-            (n == 1 || verifies) && seq.next_image == seq.items.size()) {
+            (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
@@ -2027,56 +2023,44 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 }
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
-    std::uint32_t first = 0;
+    auto& p = *impl_;
+    std::size_t rows = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        auto& s         = impl_->sequences.at(slots[i]);
-        const auto part = input.subspan(first, widths[i]);
-        s.proposed.assign(part.begin(), part.end());
-        if (impl_->replays) { impl_->copy(s.recurrence, s.trail, s.recurrence.bytes); }
-        first += widths[i];
+        auto& s = p.sequences.at(slots[i]);
+        if (!widths[i] || widths[i] - 1 > p.options.trail_rows - rows) {
+            throw std::logic_error("Mistral 5 verification exceeds the round capacity");
+        }
+        s.proposed     = widths[i];
+        s.trail_offset = rows * s.recurrence.bytes;
+        rows += widths[i] - 1;
     }
-    impl_->together(slots, input, widths, true);
+    p.together(slots, input, widths, true);
 }
 
 void Executor::commit(Indices slots, Indices kept) {
     auto& p = *impl_;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s                  = p.sequences.at(slots[i]);
-        const auto width         = std::uint32_t(s.proposed.size());
+        const auto width         = s.proposed;
         const std::uint32_t base = s.position - width, end = base + kept[i];
         // A banned word's hold that begins inside the kept tokens: the state after its first
         // `*at - base` of them.
         const auto at       = std::exchange(s.hold_wanted, std::nullopt);
         const bool inside   = at && *at > base && *at <= end;
         const bool midround = inside && *at < end;
-        if (p.replays && (kept[i] < width || midround)) {
-            // The trail keeps the state before the round: the kept tokens run again, in two
-            // parts around a hold among them.
-            s.position = base;
-            p.copy(s.trail, s.recurrence, s.recurrence.bytes);
-            std::uint32_t done = 0;
-            if (midround) {
-                done = *at - base;
-                p.step(slots[i], Tokens(s.proposed).first(done), 0);
-                p.keep(s);
-            }
-            if (kept[i] > done) {
-                p.step(slots[i], Tokens(s.proposed).subspan(done, kept[i] - done), 0);
-            }
-        } else {
-            if (midround) {
-                p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
-                s.held_at = *at;
-            }
-            if (kept[i] < width) {
-                if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
-                s.position = end;
-                p.copy(s.trail, s.recurrence, s.recurrence.bytes,
-                       (kept[i] - 1) * s.recurrence.bytes);
-            }
+        if (midround) {
+            p.copy(p.verification_trail, s.held, s.held.bytes,
+                   s.trail_offset + (*at - base - 1) * s.recurrence.bytes);
+            s.held_at = *at;
+        }
+        if (kept[i] < width) {
+            if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
+            s.position = end;
+            p.copy(p.verification_trail, s.recurrence, s.recurrence.bytes,
+                   s.trail_offset + (kept[i] - 1) * s.recurrence.bytes);
         }
         if (inside && !midround) { p.keep(s); }
-        s.proposed.clear();
+        s.proposed = 0;
     }
 }
 
@@ -2086,9 +2070,9 @@ void Executor::hold(std::uint32_t slot, std::uint32_t at) {
     s.held_at.reset();
     s.hold_wanted.reset();
     if (!s.held.p) { return; }
-    if (s.proposed.empty()) {
+    if (!s.proposed) {
         if (at == s.position) { p.keep(s); }
-    } else if (at > s.position - s.proposed.size() && at <= s.position) {
+    } else if (at > s.position - s.proposed && at <= s.position) {
         s.hold_wanted = at;
     }
 }
@@ -2100,7 +2084,7 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
     if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
     p.copy(s.held, s.recurrence);
     s.position = *s.held_at;
-    s.proposed.clear();
+    s.proposed = 0;
     return true;
 }
 
