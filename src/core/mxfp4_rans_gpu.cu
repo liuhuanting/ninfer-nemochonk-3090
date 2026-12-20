@@ -4,6 +4,7 @@
 #include "core/mxfp4_rans.h"
 
 #include <cstdint>
+#include <mutex>
 
 namespace ninfer {
 namespace {
@@ -81,7 +82,8 @@ struct Renorm {
 __global__ void __launch_bounds__(kWarps * 32)
     mxfp4_rans_decode(const Mxfp4RansJob* jobs, std::uint32_t blocks_per_job,
                       std::uint32_t* error) {
-    __shared__ Tables tables;
+    extern __shared__ std::uint8_t shared_raw[];
+    auto& tables = *reinterpret_cast<Tables*>(shared_raw);
     __shared__ Mxfp4RansHeader header;
     const std::uint32_t job_index = blockIdx.x / blocks_per_job;
     const std::uint32_t part      = blockIdx.x % blocks_per_job;
@@ -201,7 +203,13 @@ void mxfp4_rans_decode_gpu(const Mxfp4RansJob* jobs, std::uint32_t count,
     if (count == 0) { return; }
     const std::uint32_t blocks_per_job =
         max_segments == 0 ? 1 : (max_segments + kWarps - 1) / kWarps;
-    mxfp4_rans_decode<<<count * blocks_per_job, kWarps * 32, 0, stream>>>(
+    static std::once_flag shared_once;
+    std::call_once(shared_once, [] {
+        CUDA_CHECK(cudaFuncSetAttribute(mxfp4_rans_decode,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        int(sizeof(Tables))));
+    });
+    mxfp4_rans_decode<<<count * blocks_per_job, kWarps * 32, sizeof(Tables), stream>>>(
         jobs, blocks_per_job, error);
     CUDA_CHECK(cudaGetLastError());
 }
