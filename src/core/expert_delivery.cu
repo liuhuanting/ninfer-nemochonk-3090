@@ -475,7 +475,11 @@ struct ExpertDelivery::Impl {
     };
     bool any_rans = false;
     RansStage rans_call, rans_round, rans_ahead;
-    Storage rans_error;
+    // The decode error word lives in mapped pinned memory: kernels flag it over the bus
+    // and the service reads it after its stream finish, so checking costs no extra sync
+    // (a synchronous copy here would drain the whole device once a layer call).
+    std::unique_ptr<PinnedHostBuffer> rans_error_host;
+    std::uint32_t* rans_error_device = nullptr;
     // Host compressed arenas by pinned region, adopted over the blobs' load layout so an
     // idle exchange can move residency between a locked expert and a hot arena one.
     struct HostArena {
@@ -872,9 +876,12 @@ struct ExpertDelivery::Impl {
             make_stage(rans_call);
             make_stage(rans_round);
             make_stage(rans_ahead);
-            rans_error = Storage(4, rank.device, options.suspendable);
-            rans_error.fill();
-            allocation.metadata_bytes += rans_error.backing_bytes();
+            rans_error_host = std::make_unique<PinnedHostBuffer>(4);
+            std::memset(rans_error_host->data(), 0, 4);
+            void* mapped = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&mapped, rans_error_host->data(), 0));
+            rans_error_device = static_cast<std::uint32_t*>(mapped);
+            allocation.pinned_bytes += rans_error_host->size();
             build_host_arenas();
             if (options.rans_vram_bytes && options.elastic) {
                 const std::uint64_t granule = vmm::granularity(rank.device);
@@ -1170,7 +1177,6 @@ struct ExpertDelivery::Impl {
         }
         for (auto& bank : banks) { function(bank); }
         for (auto& layer : layers) { function(layer.tables); }
-        if (rans_error.bytes) { function(rans_error); }
         if (rans_tier.growable) { function(rans_tier); }
         for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
             if (stage->arena.bytes) { function(stage->arena); }
@@ -1684,7 +1690,7 @@ struct ExpertDelivery::Impl {
         launch(stream);
         mxfp4_rans_decode_gpu(static_cast<const Mxfp4RansJob*>(stage.descriptors[u].p),
                               std::uint32_t(jobs.size()), max_segments,
-                              static_cast<std::uint32_t*>(rans_error.p), stream);
+                              rans_error_device, stream);
         record(stage.uploaded[u], stream);
     }
 
@@ -1785,11 +1791,7 @@ struct ExpertDelivery::Impl {
     // check is fatal here rather than a wrong expert later.
     void check_rans() {
         if (!any_rans) { return; }
-        std::uint32_t error = 0;
-        CUDA_CHECK(ninfer::copy_and_wait(&error, rans_error.p, 4, cudaMemcpyDeviceToHost));
-        if (error) {
-            const std::uint32_t zero = 0;
-            CUDA_CHECK(ninfer::copy_and_wait(rans_error.p, &zero, 4, cudaMemcpyHostToDevice));
+        if (*static_cast<volatile std::uint32_t*>(rans_error_host->data())) {
             throw std::runtime_error("expert delivery: malformed NMR1 stream");
         }
     }

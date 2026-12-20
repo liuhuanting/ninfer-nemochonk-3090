@@ -36,16 +36,27 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
     struct Scratch {
         Mxfp4RansTables tables;
         Mxfp4RansHeader header{};
+        const std::uint8_t* key = nullptr;
+        std::uint32_t key_bytes = 0;
         std::vector<std::uint8_t> window = std::vector<std::uint8_t>(2 * kMxfp4SegmentBytes);
     };
     thread_local Scratch scratch;
-    // Rebuilt per call: a stored pointer is not an identity (the delivery reuses its
-    // read buffer for different experts), and the build is microseconds beside a decode.
+    // Tables are cached per thread by exact header contents: a stored pointer alone is
+    // not an identity (the delivery reuses its read buffer for different experts), but
+    // pointer + size + a full header compare is.
     const auto parsed = mxfp4_rans_header(stored, stored_bytes);
-    if (!parsed || !scratch.tables.build(*parsed)) {
+    if (!parsed) {
         throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
     }
-    scratch.header = *parsed;
+    if (scratch.key != stored || scratch.key_bytes != stored_bytes ||
+        std::memcmp(&scratch.header, &*parsed, sizeof *parsed) != 0) {
+        if (!scratch.tables.build(*parsed)) {
+            throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
+        }
+        scratch.header = *parsed;
+        scratch.key = stored;
+        scratch.key_bytes = stored_bytes;
+    }
     const auto& header = scratch.header;
     const std::uint32_t blocks_per_row = std::uint32_t(call.k / 32);
     const std::uint32_t segments = header.blocks / kMxfp4Restart;
@@ -210,6 +221,18 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                 }
             }
         };
+        // A rans group runs as one task: its segment window then decodes each segment
+        // once, where row cuts would decode the boundary segments again per cut. Groups
+        // still parallelize across the pool.
+        const bool rans_phase = std::any_of(groups_.begin(), groups_.end(),
+                                            [&](const Group& g) {
+                                                return up ? g.up_rans : g.down_rans;
+                                            });
+        if (rans_phase) {
+            return run(work.pool, groups_.size(), [&](std::size_t index) {
+                execute({std::uint32_t(index), 0, n});
+            });
+        }
         // For a decode every part has one column and identical cost. Partition equal parts
         // directly instead of allocating two vectors and fitting their costs twice a layer.
         if (pairs == selected && !groups_.empty()) {
