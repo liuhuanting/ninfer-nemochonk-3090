@@ -603,6 +603,32 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     }
 }
 
+// The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+void single_expert_scales() {
+    using Backend = ops::GgufCpuBackend;
+    if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
+    constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+    std::vector<std::byte> up(32 * 17), down(32 * 17);
+    for (int r = 0; r < 32; ++r) {
+        up[17 * r] = std::byte{157};
+        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
+        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+    }
+    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+    const std::int32_t ids[] = {0};
+    std::vector<B> x(32, B(0.0F)), y(32);
+    x[0] = B(0x1p-30F);
+    CpuExperts cpu(32, 32, 1, Backend::Avx2);
+    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
+                 reinterpret_cast<std::byte*>(y.data()), nullptr});
+    for (int r = 0; r < 32; ++r) {
+        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
+        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+    }
+}
+
 // The wide product without BF16 tensor cores, past a tile of the weights or of the inputs: in
 // FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range.
 void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
@@ -1397,6 +1423,7 @@ int main() {
             coded_attention(form, name, 6000, 17, key_bound, value_bound);
         }
         draft();
+        single_expert_scales();
         pixtral();
         // Each 4096-token scoring window feeds all but the final token, 256 rows at a time.
         std::vector<int> chunks(16, 256);
