@@ -1,5 +1,6 @@
 // FP64 references over the actual BF16 inputs, at the Nano release's head and expert sizes.
 #include "models/mistral5/cpu_experts.h"
+#include "models/mistral5/cpu_rows.h"
 #include "models/mistral5/kernels.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
@@ -616,16 +617,28 @@ void single_expert_scales() {
         down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
         down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
     }
-    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
-    const std::int32_t ids[] = {0};
-    std::vector<B> x(32, B(0.0F)), y(32);
-    x[0] = B(0x1p-30F);
-    CpuExperts cpu(32, 32, 1, Backend::Avx2);
-    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
-                 reinterpret_cast<std::byte*>(y.data()), nullptr});
+    // This tree's CpuExperts fixes Nano's latent/width, so drive the one-input AVX2
+    // rows (the same single() the expert products take) through both phases directly.
+    std::vector<float> x(32, 0.0F), middle(32, 0.0F), y(32, 0.0F);
+    x[0] = 0x1p-30F;
+    CpuRowsCall call;
+    call.k       = 32;
+    call.begin   = 0;
+    call.end     = 32;
+    call.columns = 1;
+    call.weights = reinterpret_cast<const std::uint8_t*>(up.data());
+    call.x[0]    = x.data();
+    call.out[0]  = middle.data();
+    call.activate = true;
+    cpu_rows_avx2(call);
+    call.weights  = reinterpret_cast<const std::uint8_t*>(down.data());
+    call.x[0]     = middle.data();
+    call.out[0]   = y.data();
+    call.activate = false;
+    cpu_rows_avx2(call);
     for (int r = 0; r < 32; ++r) {
         const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
-        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+        expect(y[r] == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
     }
 }
 
