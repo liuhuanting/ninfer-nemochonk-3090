@@ -9,7 +9,7 @@ namespace ninfer {
 namespace {
 
 constexpr int kWarps       = 4;
-constexpr int kChunk       = 512; // renormalization words a warp stages in shared memory
+constexpr int kChunk       = 256; // renormalization words a warp stages in shared memory
 constexpr int kChunkBytes  = kChunk * 2;
 
 // One blob's decode tables, built cooperatively by the block and shared by its warps (each
@@ -22,8 +22,10 @@ struct Tables {
     std::uint16_t code_ends[5][16];
     std::uint8_t scale_lut[4096];
     std::uint8_t code_lut[5][4096];
-    std::uint8_t scales[kWarps][4096]; // each warp's segment scales, for its contexts
-    std::uint16_t renorm[kWarps][kChunk];
+    // Each warp's two segments' contexts, two a byte (the scale bytes themselves go
+    // straight to global memory; only the 3-bit context is read back per block step).
+    std::uint8_t contexts[kWarps][2][2048];
+    std::uint16_t renorm[kWarps][2][kChunk];
 };
 
 __device__ std::uint32_t symbol_of(const std::uint16_t* ends, int n, std::uint32_t slot) {
@@ -139,50 +141,77 @@ __global__ void __launch_bounds__(kWarps * 32)
     }
     __syncthreads();
 
+    // Two segments a warp, interleaved step by step: while one chain waits on its
+    // shared loads the other issues, so the launch latency at narrow batch sizes is
+    // roughly one chain, not two. A lone trailing segment runs the second chain idle.
     if (segment < nseg) {
-        const std::uint8_t* seg = source + header.offsets[segment];
-        Renorm renorm{reinterpret_cast<const std::uint16_t*>(
-                          seg + sizeof(std::uint32_t) * kMxfp4Lanes),
-                      reinterpret_cast<const std::uint16_t*>(source + header.offsets[segment + 1]),
-                      tables.renorm[warp], 0, 0, lane};
-        renorm.refill();
-        // Segment starts are only 2-byte aligned in the wire format: assemble the lane's
-        // state from its two halves instead of loading a word.
-        const auto* state_halves = reinterpret_cast<const std::uint16_t*>(seg);
-        std::uint32_t x = state_halves[2 * lane] | (std::uint32_t(state_halves[2 * lane + 1]) << 16);
-        std::uint8_t* out = target + std::size_t(segment) * kMxfp4SegmentBytes;
-        // Scales first: 128 groups of 32 consecutive scales, this warp's lanes in order.
-        // They stay in shared memory: every block step below reads one back for its
-        // context, and a global read there would put DRAM latency on the serial chain.
-        std::uint8_t* my_scales = tables.scales[warp];
-        for (std::uint32_t g = 0; g < kMxfp4Restart / kMxfp4Lanes; ++g) {
+        const std::uint32_t seg_b = segment + kWarps * blocks_per_job < nseg
+                                        ? segment + kWarps * blocks_per_job
+                                        : segment;
+        const bool dual = seg_b != segment;
+        const std::uint8_t* segs[2] = {source + header.offsets[segment],
+                                       source + header.offsets[seg_b]};
+        Renorm renorms[2] = {
+            {reinterpret_cast<const std::uint16_t*>(segs[0] + sizeof(std::uint32_t) * kMxfp4Lanes),
+             reinterpret_cast<const std::uint16_t*>(source + header.offsets[segment + 1]),
+             tables.renorm[warp][0], 0, 0, lane},
+            {reinterpret_cast<const std::uint16_t*>(segs[1] + sizeof(std::uint32_t) * kMxfp4Lanes),
+             reinterpret_cast<const std::uint16_t*>(source + header.offsets[seg_b + 1]),
+             tables.renorm[warp][1], 0, 0, lane}};
+        std::uint32_t xs[2] = {0, 0};
+        std::uint8_t* outs[2] = {target + std::size_t(segment) * kMxfp4SegmentBytes,
+                                 target + std::size_t(seg_b) * kMxfp4SegmentBytes};
+        for (int c = 0; c < 2; ++c) {
+            if (c == 1 && !dual) { break; }
+            renorms[c].refill();
+            const auto* halves = reinterpret_cast<const std::uint16_t*>(segs[c]);
+            xs[c] = halves[2 * lane] | (std::uint32_t(halves[2 * lane + 1]) << 16);
+        }
+        const auto scale_step = [&](int c, std::uint32_t g) {
+            std::uint32_t& x = xs[c];
             const std::uint32_t slot = x & 4095;
             const std::uint32_t s    = tables.scale_lut[slot];
             const std::uint32_t lo   = s ? tables.scale_ends[s - 1] : 0;
             x = (x >> 12) * (tables.scale_ends[s] - lo) + slot - lo;
-            renorm.take(x, error);
-            my_scales[g * kMxfp4Lanes + lane] = std::uint8_t(s);
-            out[(g * kMxfp4Lanes + lane) * kMxfp4BlockBytes] = std::uint8_t(s);
+            renorms[c].take(x, error);
+            const std::uint32_t at = g * kMxfp4Lanes + lane;
+            const int my_ctx = mxfp4_context(int(s));
+            const int pair_ctx = __shfl_sync(~0u, my_ctx, lane | 1);
+            if ((lane & 1) == 0) {
+                tables.contexts[warp][c][at / 2] = std::uint8_t(my_ctx | (pair_ctx << 4));
+            }
+            outs[c][at * kMxfp4BlockBytes] = std::uint8_t(s);
+        };
+        for (std::uint32_t g = 0; g < kMxfp4Restart / kMxfp4Lanes; ++g) {
+            scale_step(0, g);
+            if (dual) { scale_step(1, g); }
         }
         __syncwarp();
-        // Then the blocks: lanes 0..15 the low nibbles in byte order, 16..31 the high
-        // nibbles, packed through one shuffle.
-        for (std::uint32_t b = 0; b < kMxfp4Restart; ++b) {
-            const int ctx = mxfp4_context(my_scales[b]);
+        const auto block_step = [&](int c, std::uint32_t b) {
+            std::uint32_t& x = xs[c];
+            const std::uint8_t packed = tables.contexts[warp][c][b / 2];
+            const int ctx = (b & 1) ? (packed >> 4) : (packed & 15);
             const std::uint16_t* ends = tables.code_ends[ctx];
             const std::uint32_t slot = x & 4095;
             const std::uint32_t s    = tables.code_lut[ctx][slot];
             const std::uint32_t lo   = s ? ends[s - 1] : 0;
             x = (x >> 12) * (ends[s] - lo) + slot - lo;
-            renorm.take(x, error);
+            renorms[c].take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
             if (lane < 16) {
-                out[b * kMxfp4BlockBytes + 1 + lane] = std::uint8_t(s | (high << 4));
+                outs[c][b * kMxfp4BlockBytes + 1 + lane] = std::uint8_t(s | (high << 4));
             }
+        };
+        for (std::uint32_t b = 0; b < kMxfp4Restart; ++b) {
+            block_step(0, b);
+            if (dual) { block_step(1, b); }
         }
-        if (__ballot_sync(~0u, x != kMxfp4RansLower) != 0 || !renorm.drained()) {
-            if (lane == 0) { atomicExch(error, 1u); }
+        bool bad = __ballot_sync(~0u, xs[0] != kMxfp4RansLower) != 0 || !renorms[0].drained();
+        if (dual) {
+            bad = bad || __ballot_sync(~0u, xs[1] != kMxfp4RansLower) != 0 ||
+                  !renorms[1].drained();
         }
+        if (bad && lane == 0) { atomicExch(error, 1u); }
     }
     if (part == 0 && warp == 0) {
         for (std::uint32_t i = std::uint32_t(lane); i < job.zero_tail; i += kMxfp4Lanes) {
@@ -198,7 +227,7 @@ void mxfp4_rans_decode_gpu(const Mxfp4RansJob* jobs, std::uint32_t count,
                            cudaStream_t stream) {
     if (count == 0) { return; }
     const std::uint32_t blocks_per_job =
-        max_segments == 0 ? 1 : (max_segments + kWarps - 1) / kWarps;
+        max_segments == 0 ? 1 : (max_segments + 2 * kWarps - 1) / (2 * kWarps);
     mxfp4_rans_decode<<<count * blocks_per_job, kWarps * 32, 0, stream>>>(
         jobs, blocks_per_job, error);
     CUDA_CHECK(cudaGetLastError());
