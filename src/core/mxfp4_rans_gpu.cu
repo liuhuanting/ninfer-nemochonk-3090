@@ -179,7 +179,9 @@ __global__ void __launch_bounds__(kWarps * 32)
             }
             const std::uint32_t s  = std::uint32_t(lo_i);
             const std::uint32_t hi = __shfl_sync(~0u, my_end, int(s));
-            const std::uint32_t lo = s ? __shfl_sync(~0u, my_end, int(s) - 1) : 0;
+            // Every lane must reach the shuffle: branch on its result, never on entry.
+            const std::uint32_t lo =
+                s ? __shfl_sync(~0u, my_end, int(s) - 1) : __shfl_sync(~0u, my_end, 0) * 0;
             x = (x >> 12) * (hi - lo) + slot - lo;
             renorm.take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
