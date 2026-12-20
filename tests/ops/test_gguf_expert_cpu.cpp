@@ -634,9 +634,9 @@ void check_q8_reduction(int rows, int k) {
         GgufCpuActivation activation(tokens, k);
         activation.prepare_bf16(m.format, x.data(), k, tokens);
         std::vector<float> actual(tokens * rows);
-        for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx,
-                                   GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
-                                   GgufCpuBackend::Avx512Vnni}) {
+        // No Avx (SSE-only) backend in this tree: that family rides with skipped work.
+        for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx2,
+                                   GgufCpuBackend::AvxVnni, GgufCpuBackend::Avx512Vnni}) {
             if (!gguf_cpu_backend_available(backend)) { continue; }
             gguf_cpu_rows(w, activation, 0, rows, actual.data(), rows, backend);
             require(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0,
