@@ -3000,8 +3000,16 @@ struct ExpertDelivery::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t g    = cache.growable.granule();
-        const std::uint64_t room = free > options.keep_free_bytes
+        std::uint64_t room = free > options.keep_free_bytes
                                        ? (free - options.keep_free_bytes) / g * g : 0;
+        // The compressed tier's unmapped share stays reserved, exactly as at startup:
+        // growing the raw cache into it would squeeze the tier out at the first release
+        // and change the slot count the startup sizing promised.
+        if (rans_tier.growable) {
+            const std::uint64_t unmapped =
+                tier_arena.capacity() - rans_tier.growable.mapped_bytes();
+            room = room > unmapped ? room - unmapped : 0;
+        }
         std::uint64_t budget     = before + room;
         if (options.cache_bytes) { budget = std::min(budget, *options.cache_bytes); }
         std::vector<std::uint32_t> counts;
