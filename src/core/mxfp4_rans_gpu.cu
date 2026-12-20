@@ -21,6 +21,7 @@ struct Tables {
     std::uint16_t scale_ends[256];
     std::uint16_t code_ends[5][16];
     std::uint8_t scale_lut[4096];
+    std::uint8_t code_lut[5][4096];
     std::uint8_t scales[kWarps][4096]; // each warp's segment scales, for its contexts
     std::uint16_t renorm[kWarps][kChunk];
 };
@@ -130,6 +131,12 @@ __global__ void __launch_bounds__(kWarps * 32)
     for (int i = int(threadIdx.x); i < 4096; i += int(blockDim.x)) {
         tables.scale_lut[i] = std::uint8_t(symbol_of(tables.scale_ends, 256, std::uint32_t(i)));
     }
+    for (int c = 0; c < 5; ++c) {
+        for (int i = int(threadIdx.x); i < 4096; i += int(blockDim.x)) {
+            tables.code_lut[c][i] =
+                std::uint8_t(symbol_of(tables.code_ends[c], 16, std::uint32_t(i)));
+        }
+    }
     __syncthreads();
 
     if (segment < nseg) {
@@ -159,30 +166,14 @@ __global__ void __launch_bounds__(kWarps * 32)
         }
         __syncwarp();
         // Then the blocks: lanes 0..15 the low nibbles in byte order, 16..31 the high
-        // nibbles, packed through one shuffle. The alphabet's ends ride in registers
-        // (lane i holds end i, reloaded on a context switch) and the symbol search is
-        // four shuffle-and-compare rounds, so no step waits on a shared load chain.
-        int loaded_ctx = -1;
-        std::uint32_t my_end = 0;
+        // nibbles, packed through one shuffle.
         for (std::uint32_t b = 0; b < kMxfp4Restart; ++b) {
             const int ctx = mxfp4_context(my_scales[b]);
-            if (ctx != loaded_ctx) {
-                loaded_ctx = ctx;
-                my_end = lane < 16 ? tables.code_ends[ctx][lane] : 0;
-            }
+            const std::uint16_t* ends = tables.code_ends[ctx];
             const std::uint32_t slot = x & 4095;
-            int lo_i = 0, hi_i = 15;
-            #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int mid = (lo_i + hi_i) >> 1;
-                if (slot < __shfl_sync(~0u, my_end, mid)) { hi_i = mid; } else { lo_i = mid + 1; }
-            }
-            const std::uint32_t s  = std::uint32_t(lo_i);
-            const std::uint32_t hi = __shfl_sync(~0u, my_end, int(s));
-            // Every lane must reach the shuffle: branch on its result, never on entry.
-            const std::uint32_t lo =
-                s ? __shfl_sync(~0u, my_end, int(s) - 1) : __shfl_sync(~0u, my_end, 0) * 0;
-            x = (x >> 12) * (hi - lo) + slot - lo;
+            const std::uint32_t s    = tables.code_lut[ctx][slot];
+            const std::uint32_t lo   = s ? ends[s - 1] : 0;
+            x = (x >> 12) * (ends[s] - lo) + slot - lo;
             renorm.take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
             if (lane < 16) {
