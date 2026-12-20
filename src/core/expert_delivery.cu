@@ -490,7 +490,7 @@ struct ExpertDelivery::Impl {
     // in place of a bus copy on later misses; the host or file always keeps the original.
     Storage rans_tier;
     CompressedArena tier_arena{0};
-    struct TierEntry { std::uint64_t offset = 0, stored = 0, stamp = 0; };
+    struct TierEntry { std::uint64_t offset = 0, stored = 0, stamp = 0; bool unique = false; };
     std::map<std::uint64_t, TierEntry> tier_directory;
     std::uint64_t tier_clock = 0;
     std::atomic<std::uint32_t> tier_blobs{0}, tier_experts{0}, tier_unique{0};
@@ -1626,12 +1626,17 @@ struct ExpertDelivery::Impl {
     }
     void tier_forget(std::map<std::uint64_t, TierEntry>::iterator it) {
         const std::uint64_t key = it->first;
+        const bool unique = it->second.unique;
         tier_arena.free(it->second.offset, it->second.stored);
         tier_directory.erase(it);
         tier_blobs.fetch_sub(1, std::memory_order_relaxed);
-        const std::uint64_t sibling = key ^ 1;
-        if (tier_directory.contains(sibling)) {
+        if (const auto sibling = tier_directory.find(key ^ 1);
+            sibling != tier_directory.end()) {
             tier_experts.fetch_sub(1, std::memory_order_relaxed);
+            if (unique || sibling->second.unique) {
+                tier_unique.fetch_sub(1, std::memory_order_relaxed);
+                sibling->second.unique = false;
+            }
         }
     }
     // Retains the staged bytes at `source` (device) under `key`: a device copy on `stream`
@@ -1655,10 +1660,12 @@ struct ExpertDelivery::Impl {
         stage.tier_copies.push_back({static_cast<std::byte*>(rans_tier.p) + *offset,
                                      reinterpret_cast<const std::uint8_t*>(source),
                                      std::size_t(stored)});
-        tier_directory.emplace(key, TierEntry{*offset, stored, ++tier_clock});
+        const bool completes = tier_directory.contains(key ^ 1);
+        tier_directory.emplace(
+            key, TierEntry{*offset, stored, ++tier_clock, completes && unique});
         stage.tier_keys.push_back(key);
         tier_blobs.fetch_add(1, std::memory_order_relaxed);
-        if (tier_directory.contains(key ^ 1)) {
+        if (completes) {
             tier_experts.fetch_add(1, std::memory_order_relaxed);
             if (unique) { tier_unique.fetch_add(1, std::memory_order_relaxed); }
         }

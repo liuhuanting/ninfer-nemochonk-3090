@@ -36,20 +36,16 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
     struct Scratch {
         Mxfp4RansTables tables;
         Mxfp4RansHeader header{};
-        const std::uint8_t* key = nullptr;
-        std::uint32_t key_bytes = 0;
         std::vector<std::uint8_t> window = std::vector<std::uint8_t>(2 * kMxfp4SegmentBytes);
     };
     thread_local Scratch scratch;
-    if (scratch.key != stored || scratch.key_bytes != stored_bytes) {
-        const auto header = mxfp4_rans_header(stored, stored_bytes);
-        if (!header || !scratch.tables.build(*header)) {
-            throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
-        }
-        scratch.header = *header;
-        scratch.key = stored;
-        scratch.key_bytes = stored_bytes;
+    // Rebuilt per call: a stored pointer is not an identity (the delivery reuses its
+    // read buffer for different experts), and the build is microseconds beside a decode.
+    const auto header = mxfp4_rans_header(stored, stored_bytes);
+    if (!header || !scratch.tables.build(*header)) {
+        throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
     }
+    scratch.header = *header;
     const auto& header = scratch.header;
     const std::uint32_t blocks_per_row = std::uint32_t(call.k / 32);
     const std::uint32_t segments = header.blocks / kMxfp4Restart;
@@ -68,7 +64,14 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
         const std::uint32_t window_blocks =
             std::min(kMxfp4Restart * (second ? 2 : 1), header.blocks - window_first);
         const std::uint32_t last_row = (window_first + window_blocks) / blocks_per_row;
-        const int end = std::min(call.end, std::max(begin + 1, int(last_row)));
+        // The vector activation pass strides eight rows: a window's whole rows must be a
+        // multiple of eight, or its last store runs past the output. Task bounds are
+        // 16-row aligned and the totals (768, 4096) are eight-row aligned, so the final
+        // window needs no rounding; intermediate ones round down (a window always holds
+        // at least 32 whole rows past begin, so this never stalls).
+        int end = std::min(call.end, int(last_row));
+        end = begin + (end - begin) / 8 * 8;
+        if (end == begin) { end = call.end; }
         CpuRowsCall sub = call;
         sub.weights = window + (std::uint32_t(begin) * blocks_per_row - window_first) *
                                     kMxfp4BlockBytes;

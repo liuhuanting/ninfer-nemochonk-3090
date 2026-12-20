@@ -366,10 +366,22 @@ void rans_compress_experts(const artifact::Reader& reader,
     // Phase 1: compact every pinned blob in address order within its registration.
     for (auto& [key, region] : regions) {
         std::byte* cursor = region.first;
-        for (ExpertBlob* blob : region.pinned) {
+        for (std::size_t i = 0; i < region.pinned.size(); ++i) {
+            ExpertBlob* blob = region.pinned[i];
+            // The write cursor may never pass the next blob's start: rounding a nearly
+            // incompressible blob up to 256 could otherwise eat its neighbour (and, at
+            // the region's end, the block's). Savings on this artifact are ~150 KiB a
+            // blob, so the guard is insurance, but cheap insurance.
+            std::byte* const limit =
+                i + 1 < region.pinned.size()
+                    ? const_cast<std::byte*>(
+                          static_cast<const std::byte*>(region.pinned[i + 1]->pinned))
+                    : region.end;
             std::uint32_t stored = 0;
             if (entries) {
                 const auto& entry = (*entries)[index_of[blob]];
+                const std::uint64_t written = entry.raw_flag ? raw_bytes : entry.stored;
+                if (cursor + written > limit) { break; }
                 if (!entry.raw_flag) {
                     pread_all(sidecar_fd, cursor, entry.stored, entry.offset);
                     stored = entry.stored;
@@ -383,6 +395,8 @@ void rans_compress_experts(const artifact::Reader& reader,
             } else {
                 stored = mxfp4_rans_encode(static_cast<const std::uint8_t*>(blob->pinned),
                                            raw_bytes, wire.data());
+                const std::uint64_t written = stored == raw_bytes ? raw_bytes : stored;
+                if (cursor + written > limit) { break; }
                 if (stored == raw_bytes) {
                     std::memmove(cursor, const_cast<const void*>(blob->pinned), raw_bytes);
                     stored = 0;
