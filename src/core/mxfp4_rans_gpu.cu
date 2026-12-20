@@ -8,7 +8,7 @@
 namespace ninfer {
 namespace {
 
-constexpr int kWarps       = 8;
+constexpr int kWarps       = 4;
 constexpr int kChunk       = 512; // renormalization words a warp stages in shared memory
 constexpr int kChunkBytes  = kChunk * 2;
 
@@ -21,7 +21,7 @@ struct Tables {
     std::uint16_t scale_ends[256];
     std::uint16_t code_ends[5][16];
     std::uint8_t scale_lut[4096];
-    std::uint8_t code_lut[5][4096];
+    std::uint8_t scales[kWarps][4096]; // each warp's segment scales, for its contexts
     std::uint16_t renorm[kWarps][kChunk];
 };
 
@@ -130,12 +130,6 @@ __global__ void __launch_bounds__(kWarps * 32)
     for (int i = int(threadIdx.x); i < 4096; i += int(blockDim.x)) {
         tables.scale_lut[i] = std::uint8_t(symbol_of(tables.scale_ends, 256, std::uint32_t(i)));
     }
-    for (int c = 0; c < 5; ++c) {
-        for (int i = int(threadIdx.x); i < 4096; i += int(blockDim.x)) {
-            tables.code_lut[c][i] =
-                std::uint8_t(symbol_of(tables.code_ends[c], 16, std::uint32_t(i)));
-        }
-    }
     __syncthreads();
 
     if (segment < nseg) {
@@ -151,25 +145,41 @@ __global__ void __launch_bounds__(kWarps * 32)
         std::uint32_t x = state_halves[2 * lane] | (std::uint32_t(state_halves[2 * lane + 1]) << 16);
         std::uint8_t* out = target + std::size_t(segment) * kMxfp4SegmentBytes;
         // Scales first: 128 groups of 32 consecutive scales, this warp's lanes in order.
+        // They stay in shared memory: every block step below reads one back for its
+        // context, and a global read there would put DRAM latency on the serial chain.
+        std::uint8_t* my_scales = tables.scales[warp];
         for (std::uint32_t g = 0; g < kMxfp4Restart / kMxfp4Lanes; ++g) {
             const std::uint32_t slot = x & 4095;
             const std::uint32_t s    = tables.scale_lut[slot];
             const std::uint32_t lo   = s ? tables.scale_ends[s - 1] : 0;
             x = (x >> 12) * (tables.scale_ends[s] - lo) + slot - lo;
             renorm.take(x, error);
+            my_scales[g * kMxfp4Lanes + lane] = std::uint8_t(s);
             out[(g * kMxfp4Lanes + lane) * kMxfp4BlockBytes] = std::uint8_t(s);
         }
-        __syncwarp();
         // Then the blocks: lanes 0..15 the low nibbles in byte order, 16..31 the high
-        // nibbles, packed through one shuffle. The block's scale byte (just written by this
-        // warp, read back uniformly) selects the nibble alphabet.
+        // nibbles, packed through one shuffle. The alphabet's ends ride in registers
+        // (lane i holds end i, reloaded on a context switch) and the symbol search is
+        // four shuffle-and-compare rounds, so no step waits on a shared load chain.
+        int loaded_ctx = -1;
+        std::uint32_t my_end = 0;
         for (std::uint32_t b = 0; b < kMxfp4Restart; ++b) {
-            const int ctx = mxfp4_context(out[b * kMxfp4BlockBytes]);
-            const std::uint16_t* ends = tables.code_ends[ctx];
+            const int ctx = mxfp4_context(my_scales[b]);
+            if (ctx != loaded_ctx) {
+                loaded_ctx = ctx;
+                my_end = lane < 16 ? tables.code_ends[ctx][lane] : 0;
+            }
             const std::uint32_t slot = x & 4095;
-            const std::uint32_t s    = tables.code_lut[ctx][slot];
-            const std::uint32_t lo   = s ? ends[s - 1] : 0;
-            x = (x >> 12) * (ends[s] - lo) + slot - lo;
+            int lo_i = 0, hi_i = 15;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int mid = (lo_i + hi_i) >> 1;
+                if (slot < __shfl_sync(~0u, my_end, mid)) { hi_i = mid; } else { lo_i = mid + 1; }
+            }
+            const std::uint32_t s  = std::uint32_t(lo_i);
+            const std::uint32_t hi = __shfl_sync(~0u, my_end, int(s));
+            const std::uint32_t lo = s ? __shfl_sync(~0u, my_end, int(s) - 1) : 0;
+            x = (x >> 12) * (hi - lo) + slot - lo;
             renorm.take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
             if (lane < 16) {
