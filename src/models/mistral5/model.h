@@ -78,6 +78,18 @@ std::int64_t decoded_layer_values(const Model& model);
 std::uint64_t prompt_span_reclaim(const Model& model, std::uint32_t prefill_chunk,
                                   std::uint32_t max_context, std::uint64_t expert_slot,
                                   int device);
+// Whether borrowing `borrow` bytes of prompt-span workspace fits beside the locked experts: the
+// elastic cache can give up cache_bytes - locked_bytes and the device free_bytes - keep_bytes.
+// Backed KV is not charged again here: growing it already shrank the cache (back()), and the
+// fixed state counted in kv_backed never came out of the cache.
+inline bool prompt_span_borrow_fits(std::uint64_t borrow, std::uint64_t cache_bytes,
+                                    std::uint64_t locked_bytes, std::uint64_t free_bytes,
+                                    std::uint64_t keep_bytes) {
+    const std::uint64_t shrinkable = cache_bytes > locked_bytes ? cache_bytes - locked_bytes : 0;
+    const std::uint64_t headroom =
+        shrinkable + (free_bytes > keep_bytes ? free_bytes - keep_bytes : 0);
+    return borrow <= headroom;
+}
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,

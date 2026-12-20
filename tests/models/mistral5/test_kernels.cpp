@@ -2,6 +2,7 @@
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/cpu_rows.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/model.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
@@ -1362,11 +1363,29 @@ void pixtral() {
 
 std::string fp8_rows_mismatch(); // test_fp8_rows.cu
 
+// The prompt-span borrow gate: backed KV is not charged against the cache a second time. The
+// first case is schllm's live refusal under the old kv_backed charge (586088448 + 411041792 >
+// 964689920), which collapsed every wide span to single chunks and doubled prefill reads.
+void prompt_span_borrow_math() {
+    const std::uint64_t mib = 1ULL << 20;
+    expect(prompt_span_borrow_fits(411041792ULL, 15573450752ULL, 14608760832ULL, 473 * mib,
+                                   512 * mib),
+           "prompt-span borrow: the live 392 MiB borrow fits beside the locked experts");
+    expect(!prompt_span_borrow_fits(1200 * mib, 15573450752ULL, 14608760832ULL, 473 * mib,
+                                    512 * mib),
+           "prompt-span borrow: a borrow past cache - locked + free - keep is refused");
+    expect(prompt_span_borrow_fits(100 * mib, 100 * mib, 100 * mib, 700 * mib, 512 * mib),
+           "prompt-span borrow: free memory beyond keep counts when the cache is all locked");
+    expect(!prompt_span_borrow_fits(1, 100 * mib, 200 * mib, 0, 512 * mib),
+           "prompt-span borrow: locked past the cache leaves nothing to borrow");
+}
+
 int main() {
     int devices = 0;
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
+        prompt_span_borrow_math();
         wide(1, true);
         wide(5, true);
         wide(3, false);
