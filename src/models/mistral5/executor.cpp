@@ -711,29 +711,32 @@ struct Executor::Impl {
     }
 
     // The largest span of `n` tokens (n itself, or a whole number of chunks below it) whose
-    // fixed-VA borrow fits beside the locked experts now; one chunk when no wider span fits. A
-    // refused full span still runs in the widest spans that fit, so a layer's bank fills once a
-    // span instead of once a chunk.
-    std::uint32_t span_that_fits(std::uint32_t n) {
+    // fixed-VA borrow fits beside the locked experts now, and whether the decoded-words tail
+    // fits with it; one chunk when no wider span fits. A refused full span still runs in the
+    // widest spans that fit, so a layer's bank fills once a span instead of once a chunk; a
+    // span without the words tail only re-decodes its coded matrices per chunk.
+    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n) {
         const std::uint32_t chunk = options.prefill_chunk;
-        if (!span_borrow || n <= chunk) { return n; }
+        if (!span_borrow || n <= chunk) { return {n, true}; }
         const auto memory        = delivery->memory();
         const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const auto fits = [&](std::uint32_t tokens) {
+        const auto fits = [&](std::uint32_t tokens, bool with_words) {
             const std::uint64_t borrow =
                 streams.borrow_bytes(std::size_t(tokens) * span_row) +
-                words.borrow_bytes(words.bytes);
+                (with_words ? words.borrow_bytes(words.bytes) : 0);
             return prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
                                            keep);
         };
-        if (fits(n)) { return n; }
+        if (fits(n, true)) { return {n, true}; }
+        if (fits(n, false)) { return {n, false}; }
         for (std::uint32_t tokens = (n - 1) / chunk * chunk; tokens >= 2 * chunk;
              tokens -= chunk) {
-            if (fits(tokens)) { return tokens; }
+            if (fits(tokens, true)) { return {tokens, true}; }
+            if (fits(tokens, false)) { return {tokens, false}; }
         }
-        return chunk;
+        return {chunk, false};
     }
 
     // Map a wide span's fixed-VA tails after its KV rows are backed. The borrow must fit beside
@@ -741,10 +744,10 @@ struct Executor::Impl {
     // back(), so only the borrow itself is charged); otherwise step() runs the widest spans that
     // fit, or ordinary chunks from the permanently resident prefix, without changing their
     // arithmetic.
-    bool borrow_span(std::uint32_t n) {
+    bool borrow_span(std::uint32_t n, bool with_words) {
         if (!span_borrow) { return true; }
         const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
-        const std::size_t word_bytes = words.borrow_bytes(words.bytes);
+        const std::size_t word_bytes = with_words ? words.borrow_bytes(words.bytes) : 0;
         const std::uint64_t borrow = stream_bytes + word_bytes;
         const auto memory = delivery->memory();
         const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
@@ -770,7 +773,8 @@ struct Executor::Impl {
             if (!freed) { break; }
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
         }
-        if (!streams.borrow(std::size_t(n) * span_row) || !words.borrow(words.bytes)) {
+        if (!streams.borrow(std::size_t(n) * span_row) ||
+            (with_words && !words.borrow(words.bytes))) {
             streams.release();
             words.release();
             words_active = words.baseline;
@@ -781,7 +785,7 @@ struct Executor::Impl {
                          n);
             return false;
         }
-        words_active = words.bytes;
+        words_active = with_words ? words.bytes : words.baseline;
         return true;
     }
 
@@ -1687,8 +1691,8 @@ struct Executor::Impl {
         back(seq, seq.position + std::uint32_t(input.size()));
         const int n = int(input.size());
         if (n > int(options.prefill_chunk) && span_borrow) {
-            const std::uint32_t piece = span_that_fits(std::uint32_t(n));
-            if (piece < std::uint32_t(n) || !borrow_span(n)) {
+            const auto [piece, with_words] = span_that_fits(std::uint32_t(n));
+            if (piece < std::uint32_t(n) || !borrow_span(n, with_words)) {
                 const int step_tokens =
                     int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
                 if (piece < std::uint32_t(n)) {
