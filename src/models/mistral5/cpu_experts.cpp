@@ -41,11 +41,11 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
     thread_local Scratch scratch;
     // Rebuilt per call: a stored pointer is not an identity (the delivery reuses its
     // read buffer for different experts), and the build is microseconds beside a decode.
-    const auto header = mxfp4_rans_header(stored, stored_bytes);
-    if (!header || !scratch.tables.build(*header)) {
+    const auto parsed = mxfp4_rans_header(stored, stored_bytes);
+    if (!parsed || !scratch.tables.build(*parsed)) {
         throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
     }
-    scratch.header = *header;
+    scratch.header = *parsed;
     const auto& header = scratch.header;
     const std::uint32_t blocks_per_row = std::uint32_t(call.k / 32);
     const std::uint32_t segments = header.blocks / kMxfp4Restart;
