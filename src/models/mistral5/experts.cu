@@ -131,12 +131,108 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
 // of the row 64 below in a tile of 128, from two aligned words loaded two steps ahead. Staged, it
 // also stores a quarter step of the inputs of a pair, or of two, loaded with them; otherwise the
 // inputs arrive in three cp.async stages.
-template <int K, int N, bool Up, int Rows, bool Staged>
-__global__ void __launch_bounds__(kWarps * 32, 2)
-    grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
-                   const int* __restrict__ sorted, const int* __restrict__ active,
-                   const int* __restrict__ active_count, const B* __restrict__ x,
-                   B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+// Parallel load + decode of a PAL2 tile's exact E8M0 scales into `tile_scales[Rows * kSteps]`,
+// returning the nibble plane base. Uses `scratch` (>= 2 * kWarps words) during init only; no
+// single-thread prefix-sum stall and no global index/bitmap reads in the inner MMA loop.
+template <int Blocks, int Rows, int Steps>
+__device__ __forceinline__ const unsigned char* pal2_load_tile_scales(
+    const unsigned char* expert_base, int row0, int tid, int warp, int lane,
+    unsigned char* tile_scales, unsigned* scratch) {
+    constexpr int kThreads    = kWarps * 32;
+    constexpr int kTileBlocks = Rows * Steps;
+    constexpr int kTileWords  = kTileBlocks >> 5;
+    static_assert(kTileBlocks % 32 == 0 && kTileWords <= kThreads);
+    const auto* hdr          = reinterpret_cast<const Mxfp4Pal2Header*>(expert_base);
+    const bool raw_scales    = (hdr->flags & kMxfp4Pal2FlagRaw) != 0u;
+    const unsigned esc_count = hdr->esc_count;
+    const auto* nib          = expert_base + mxfp4_pal2_nibble_offset(Blocks, esc_count, hdr->flags);
+    const int b_lo           = row0 * Steps;
+    if (raw_scales) {
+        const auto* raw_sc = expert_base + kMxfp4Pal2HeaderBytes + b_lo;
+        for (int i = tid; i < kTileBlocks; i += kThreads) { tile_scales[i] = raw_sc[i]; }
+        __syncthreads();
+        return nib;
+    }
+    const unsigned palette4 = unsigned(hdr->palette[0]) | (unsigned(hdr->palette[1]) << 8) |
+                              (unsigned(hdr->palette[2]) << 16) | (unsigned(hdr->palette[3]) << 24);
+    const auto* idx_base = expert_base + mxfp4_pal2_index_offset() + (b_lo >> 2);
+    if (esc_count == 0u) {
+        for (int q = tid; q < kTileBlocks / 4; q += kThreads) {
+            const unsigned b = idx_base[q];
+            unsigned packed  = 0u;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                packed |= ((palette4 >> (8u * ((b >> (2 * u)) & 3u))) & 0xFFu) << (8u * u);
+            }
+            reinterpret_cast<unsigned*>(tile_scales)[q] = packed;
+        }
+        __syncthreads();
+        return nib;
+    }
+    const int w_lo = b_lo >> 5;
+    const auto* bm = reinterpret_cast<const unsigned*>(expert_base + mxfp4_pal2_bitmap_offset(Blocks));
+    const auto* esc = expert_base + mxfp4_pal2_escape_offset(Blocks);
+    unsigned pre    = 0u;
+    for (int i = tid; i < w_lo; i += kThreads) { pre += __popc(__ldg(bm + i)); }
+    pre += __shfl_down_sync(0xffffffffu, pre, 16);
+    pre += __shfl_down_sync(0xffffffffu, pre, 8);
+    pre += __shfl_down_sync(0xffffffffu, pre, 4);
+    pre += __shfl_down_sync(0xffffffffu, pre, 2);
+    pre += __shfl_down_sync(0xffffffffu, pre, 1);
+    if (lane == 0) { scratch[warp] = pre; }
+    const bool in_tile    = tid < kTileWords;
+    const unsigned my_bm  = in_tile ? __ldg(bm + w_lo + tid) : 0u;
+    const unsigned my_pop = __popc(my_bm);
+    unsigned incl         = my_pop;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const unsigned other = __shfl_up_sync(0xffffffffu, incl, off);
+        if (lane >= off) { incl += other; }
+    }
+    if (lane == 31) { scratch[kWarps + warp] = incl; }
+    __syncthreads();
+    unsigned base_esc = 0u;
+#pragma unroll
+    for (int wi = 0; wi < kWarps; ++wi) {
+        base_esc += scratch[wi];
+        if (wi < warp) { base_esc += scratch[kWarps + wi]; }
+    }
+    unsigned my_rank = base_esc + (incl - my_pop);
+    if (in_tile) {
+        const uint2 idx8 = *reinterpret_cast<const uint2*>(idx_base + 8 * tid);
+        auto* dst        = reinterpret_cast<unsigned*>(tile_scales) + 8 * tid;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const unsigned iw = (w == 0) ? idx8.x : idx8.y;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const unsigned ib  = (iw >> (8 * u)) & 0xFFu;
+                const unsigned bm4 = (my_bm >> (16 * w + 4 * u)) & 0xFu;
+                unsigned packed    = 0u;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const unsigned s =
+                        ((bm4 >> b) & 1u)
+                            ? esc[my_rank++]
+                            : ((palette4 >> (8u * ((ib >> (2 * b)) & 3u))) & 0xFFu);
+                    packed |= (s << (8u * b));
+                }
+                dst[4 * w + u] = packed;
+            }
+        }
+    }
+    __syncthreads();
+    return nib;
+}
+
+template <int K, int N, bool Up, int Rows, bool Staged, bool Pal2>
+__device__ __forceinline__ void grouped_body(Weight base, const void* const* table, int count,
+                                             const int* __restrict__ bounds,
+                                             const int* __restrict__ sorted,
+                                             const int* __restrict__ active,
+                                             const int* __restrict__ active_count,
+                                             const B* __restrict__ x, B* __restrict__ y,
+                                             const std::uint32_t* __restrict__ pal2_mask) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     // A tile's pairs, and the sets of 64 rows and of 64 pairs a thread loads.
     constexpr int kTile = kRows * kPairs / Rows, kRowSets = Rows / 64, kPairSets = kTile / 64;
@@ -144,26 +240,46 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     static_assert(N % Rows == 0 && K % kCols == 0 && K / kCols % 2 == 0 &&
                   kRowWarps * kTile / 32 == kWarps);
     if (int(blockIdx.y) >= *active_count) { return; }
+    const int e = active[blockIdx.y];
+    if constexpr (Pal2) {
+        if (!table || !pal2_is_set(pal2_mask, Up ? 0 : 1, count, e)) { return; }
+    } else {
+        if (table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e)) { return; }
+    }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
+    constexpr int kRowBytes = Pal2 ? kSteps * 16 : kStride;
+    constexpr int kStepBytes = Pal2 ? 16 : kBlock;
     __shared__ __align__(16) B ws[2][Rows][kPitch];
     __shared__ float scales[2][Rows];
     __shared__ __align__(16) B xs[Staged ? 2 : kStages][kTile][kPitch];
-    __shared__ unsigned pal2_bm[256];
-    __shared__ unsigned pal2_pref[256];
-    __shared__ unsigned pal2_warp[kWarps];
-    const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
+    constexpr bool kTileScales = Pal2 && Staged;
+    constexpr bool kPal2Init   = Pal2 && !Staged;
+    __shared__ __align__(16) unsigned char tile_scales[kTileScales ? Rows * kSteps : 1];
+    __shared__ unsigned pal2_bm[kPal2Init ? 256 : 1];
+    __shared__ unsigned pal2_pref[kPal2Init ? 256 : 1];
+    __shared__ unsigned pal2_warp[kPal2Init ? kWarps : 1];
+    const int begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int wm = warp % kRowWarps, wn = warp / kRowWarps, row0 = blockIdx.x * Rows;
     const int own = tid >> 2, quarter = tid & 3;
     const auto* expert_base =
         table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
               : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    const Pal2Device pal = pal2_init<N * kSteps, kWarps * 32, kWarps>(
-        expert_base, table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e),
-        row0 * kSteps, (row0 + Rows) * kSteps, tid, warp, lane, pal2_bm, pal2_pref, pal2_warp);
-    const auto* w = pal.active
-                        ? pal.nib + (row0 + own) * (kSteps * 16) + 4 * quarter
-                        : expert_base + (row0 + own) * kStride + 1 + 4 * quarter;
+    Pal2Device pal{};
+    const unsigned char* w = nullptr;
+    if constexpr (kTileScales) {
+        const auto* nib = pal2_load_tile_scales<N * kSteps, Rows, kSteps>(
+            expert_base, row0, tid, warp, lane, tile_scales,
+            reinterpret_cast<unsigned*>(&ws[0][0][0]));
+        w = nib + (row0 + own) * (kSteps * 16) + 4 * quarter;
+    } else if constexpr (kPal2Init) {
+        pal = pal2_init<N * kSteps, kWarps * 32, kWarps>(
+            expert_base, true, row0 * kSteps, (row0 + Rows) * kSteps, tid, warp, lane, pal2_bm,
+            pal2_pref, pal2_warp);
+        w = pal.nib + (row0 + own) * (kSteps * 16) + 4 * quarter;
+    } else {
+        w = expert_base + (row0 + own) * kStride + 1 + 4 * quarter;
+    }
 
     struct Codes {
         unsigned low[kRowSets], high[kRowSets], scale[kRowSets];
@@ -175,17 +291,19 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         if (step >= kSteps) { return; }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
-            const auto* row = pal.active
-                                  ? w + 64 * r * (kSteps * 16) + step * 16
-                                  : w + 64 * r * kStride + step * kBlock;
+            const auto* row = w + 64 * r * kRowBytes + step * kStepBytes;
             const auto at   = reinterpret_cast<std::uintptr_t>(row);
             c.low[r]        = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
             c.high[r]       = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
             if (quarter == 0) {
-                c.scale[r] = pal.active
-                                 ? pal2_scale_at(pal, (row0 + 64 * r + own) * kSteps + step,
-                                                 pal2_bm, pal2_pref)
-                                 : row[-1];
+                if constexpr (kTileScales) {
+                    c.scale[r] = tile_scales[(64 * r + own) * kSteps + step];
+                } else if constexpr (kPal2Init) {
+                    c.scale[r] = pal2_scale_at(pal, (row0 + 64 * r + own) * kSteps + step, pal2_bm,
+                                               pal2_pref);
+                } else {
+                    c.scale[r] = row[-1];
+                }
             }
         }
 #    pragma unroll
@@ -199,9 +317,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         if (step >= kSteps) { return; }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
-            const auto* at = pal.active
-                                 ? w + 64 * r * (kSteps * 16) + step * 16
-                                 : w + 64 * r * kStride + step * kBlock;
+            const auto* at       = w + 64 * r * kRowBytes + step * kStepBytes;
             const unsigned shift = 8 * (unsigned(reinterpret_cast<std::uintptr_t>(at)) & 3);
             const unsigned codes = __funnelshift_rc(c.low[r], c.high[r], shift);
             uint2 a, b;
@@ -321,6 +437,27 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         }
     }
 #endif
+}
+
+template <int K, int N, bool Up, int Rows, bool Staged>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
+                   const int* __restrict__ sorted, const int* __restrict__ active,
+                   const int* __restrict__ active_count, const B* __restrict__ x,
+                   B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+    grouped_body<K, N, Up, Rows, Staged, false>(base, table, count, bounds, sorted, active,
+                                                active_count, x, y, pal2_mask);
+}
+
+template <int K, int N, bool Up, int Rows, bool Staged>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    grouped_pal2_kernel(Weight base, const void* const* table, int count,
+                        const int* __restrict__ bounds, const int* __restrict__ sorted,
+                        const int* __restrict__ active, const int* __restrict__ active_count,
+                        const B* __restrict__ x, B* __restrict__ y,
+                        const std::uint32_t* __restrict__ pal2_mask) {
+    grouped_body<K, N, Up, Rows, Staged, true>(base, table, count, bounds, sorted, active,
+                                               active_count, x, y, pal2_mask);
 }
 
 // The same grouping without tensor cores, in FP32. Groups of kSimtPairs pairs of one expert, in
@@ -941,10 +1078,22 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                 <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                     l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
                     intermediate, pal2_mask);
+            if (table && pal2_mask) {
+                grouped_pal2_kernel<latent, width, true, 128, Staged>
+                    <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
+                        l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
+                        intermediate, pal2_mask);
+            }
             grouped_kernel<width, latent, false, kRows, Staged>
                 <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                     l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
                     products, pal2_mask);
+            if (table && pal2_mask) {
+                grouped_pal2_kernel<width, latent, false, kRows, Staged>
+                    <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                        l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
+                        intermediate, products, pal2_mask);
+            }
         };
         if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
             run.template operator()<false>();
