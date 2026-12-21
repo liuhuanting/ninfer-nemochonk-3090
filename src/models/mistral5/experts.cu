@@ -498,18 +498,21 @@ __global__ void __launch_bounds__(128)
 // FP32 sums of their own for each pair, which end in one fixed tree; it loads the codes of kAhead
 // blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
 // each sum one fused operation a column.
-template <int K, int N, bool Up, int Tile = 32>
+template <int K, int N, bool Up, int Tile = 32, int KAhead = 8>
 __global__ void __launch_bounds__(Tile * 4)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y,
                   const std::uint32_t* __restrict__ pal2_mask) {
-    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile;
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = KAhead, kTile = Tile;
     constexpr int kThreads = kTile * 4, kTogether = 2;
-    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory (36
-    // words: the eight rows' four quarters read 32 different banks).
-    constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
+    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory.
+    // The pitch in words is 4 mod 32 (144 B at kAhead 8, 272 B at 16), so the eight rows' four
+    // quarters read 32 different banks.
+    constexpr int kWords    = kAhead * kBlock / 8;
+    constexpr int kRowPitch = (kWords + (kWords & 1)) * 8, kLoads = (8 * kWords + 31) / 32;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kThreads >= 32 && kTile % 8 == 0 &&
-                  kAhead * kBlock % 8 == 0 && kStride % 8 == 0 && kWords * 8 <= kRowPitch);
+                  kAhead * kBlock % 8 == 0 && kStride % 8 == 0 && kWords * 8 <= kRowPitch &&
+                  kRowPitch >= kAhead * 16 + 4 && (kRowPitch / 4) % 32 == 4);
     __shared__ __align__(16) B xs[kTogether][K];
     __shared__ __align__(16) unsigned char staged[kTile / 8][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
@@ -542,8 +545,10 @@ __global__ void __launch_bounds__(Tile * 4)
         expert_base, table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e),
         row0 * kSteps, (row0 + kTile) * kSteps, tid, warp, lane, pal2_bm, pal2_pref, pal2_warp);
     constexpr int kNibStride = kSteps * 16;
-    constexpr int kPalWords  = 33;
-    constexpr int kPalLoads  = (8 * kPalWords + 31) / 32;
+    // A row's kAhead PAL2 blocks are kAhead * 16 nibble bytes: 4 * kAhead words, one more when the
+    // nibble stream is not word-aligned.
+    constexpr int kPalWords = 4 * kAhead + 1;
+    constexpr int kPalLoads = (8 * kPalWords + 31) / 32;
     const auto* w = expert_base + std::int64_t(row - own) * kStride; // the warp's first row
     const auto* w_pal_nib = reinterpret_cast<const unsigned*>(
         reinterpret_cast<std::uintptr_t>(pal.nib + std::int64_t(row - own) * kNibStride) &
@@ -559,7 +564,7 @@ __global__ void __launch_bounds__(Tile * 4)
     unsigned char* tile = staged[warp];
     uint2 next[kLoads];
     unsigned next_pal[kPalLoads];
-    const int pal_words = pal.nib_align ? 33 : 32;
+    const int pal_words = pal.nib_align ? kPalWords : 4 * kAhead;
     const auto fetch = [&](int first) {
         if (pal.active) {
 #pragma unroll
@@ -621,16 +626,22 @@ __global__ void __launch_bounds__(Tile * 4)
                 fetch(0);
             }
             const unsigned char* mine = tile + own * kRowPitch;
-            unsigned pal_idx16 = 0, pal_bm8 = 0, pal_esc_pos = 0;
+            unsigned pal_idx = 0, pal_bm = 0, pal_esc_pos = 0;
             if (pal.active && !pal.raw_scales) {
+                // 2 * kAhead palette bits and kAhead escape bits of this chunk; a chunk never
+                // straddles a bitmap word (kSteps and `first` are multiples of kAhead).
                 const int row_blk = row * kSteps + first;
-                pal_idx16 = *reinterpret_cast<const unsigned short*>(pal.idx + (row_blk >> 2));
+                if constexpr (kAhead > 8) {
+                    pal_idx = *reinterpret_cast<const unsigned*>(pal.idx + (row_blk >> 2));
+                } else {
+                    pal_idx = *reinterpret_cast<const unsigned short*>(pal.idx + (row_blk >> 2));
+                }
                 if (pal.has_esc) {
                     const int rel       = (row_blk >> 5) - pal.w_lo;
                     const unsigned word = pal2_bm[rel];
                     const unsigned sh   = unsigned(row_blk) & 31u;
-                    pal_bm8     = (word >> sh) & 0xFFu;
-                    pal_esc_pos = pal2_pref[rel] + __popc(word & ((1u << sh) - 1u));
+                    pal_bm              = (word >> sh) & ((1u << kAhead) - 1u);
+                    pal_esc_pos         = pal2_pref[rel] + __popc(word & ((1u << sh) - 1u));
                 }
             }
 #pragma unroll
@@ -645,10 +656,10 @@ __global__ void __launch_bounds__(Tile * 4)
                 if (pal.active) {
                     if (pal.raw_scales) {
                         exp = pal.raw_sc[row * kSteps + first + i];
-                    } else if ((pal_bm8 >> i) & 1u) {
+                    } else if ((pal_bm >> i) & 1u) {
                         exp = pal.esc[pal_esc_pos++];
                     } else {
-                        const unsigned slot = (pal_idx16 >> (2 * i)) & 3u;
+                        const unsigned slot = (pal_idx >> (2 * i)) & 3u;
                         exp = (pal.palette4 >> (8u * slot)) & 0xFFu;
                     }
                 } else {
@@ -789,17 +800,21 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
                     bool sparse_stage, const std::uint32_t* pal2_mask) {
+    // The down products (K = width, 128 steps) stage 16 blocks at a time (8 rounds a row); the up
+    // products keep 8 (K = latent is 24 steps, which 16 does not divide).
     narrow_kernel<latent, width, true>
         <<<dim3(width / 32, n * selected), 128, 0, stream>>>(
             l.w1, table, count, ids, input, intermediate, pal2_mask);
     // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
     // projection across more SMs. The resident stage keeps the wider tile.
     if (n == 1 && sparse_stage) {
-        narrow_kernel<width, latent, false, 16><<<dim3(latent / 16, selected), 64, 0, stream>>>(
-            l.w2, table, count, ids, intermediate, products, pal2_mask);
+        narrow_kernel<width, latent, false, 16, 16>
+            <<<dim3(latent / 16, selected), 64, 0, stream>>>(
+                l.w2, table, count, ids, intermediate, products, pal2_mask);
     } else {
-        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-            l.w2, table, count, ids, intermediate, products, pal2_mask);
+        narrow_kernel<width, latent, false, 32, 16>
+            <<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+                l.w2, table, count, ids, intermediate, products, pal2_mask);
     }
     CUDA_CHECK(cudaGetLastError());
 }
