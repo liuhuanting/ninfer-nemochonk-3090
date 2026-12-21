@@ -1897,7 +1897,7 @@ struct ExpertDelivery::Impl {
 
     // Lends bank k: nothing points into its layout any more, and its zeroed bytes hold free slots.
     // The served call's split read every such entry as a miss, and earlier calls' consumers are done.
-    void lend_bank(int k) {
+    void lend_bank(int k, bool lock_mutex = true) {
         for (std::size_t li = 0; li < layers.size(); ++li) {
             for (std::size_t e = 0; e < layers[li].bank_of.size(); ++e) {
                 if (layers[li].bank_of[e] == k) { point_nowhere(li, std::int32_t(e)); }
@@ -1929,7 +1929,8 @@ struct ExpertDelivery::Impl {
         ranges[2 * k]     = reinterpret_cast<std::uintptr_t>(banks[std::size_t(k)].p);
         ranges[2 * k + 1] = ranges[2 * k] + std::uint64_t(per_bank) * slot_bytes;
         ranges_dirty = true;
-        set_lent_count();
+        if (lock_mutex) { set_lent_count(); }
+        else { set_lent_count_locked(); }
     }
 
     // A wide call takes bank k back: the experts of its slots leave (the call read their entries
@@ -1958,11 +1959,15 @@ struct ExpertDelivery::Impl {
         set_lent_count();
     }
 
-    void set_lent_count() {
+    void set_lent_count_locked() {
         std::uint32_t lent = 0;
         for (const auto flag : bank_lent) { lent += flag ? per_bank : 0; }
-        std::lock_guard lock(mutex);
         allocation.lent_slots = lent;
+    }
+
+    void set_lent_count() {
+        std::lock_guard lock(mutex);
+        set_lent_count_locked();
     }
 
     [[nodiscard]] bool any_lent() const {
@@ -4503,7 +4508,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         // VRAM). Zero experts are duplicated across VRAM and Host RAM.
         if (p.per_bank > 0) {
             for (std::size_t b = 0; b < p.banks.size(); ++b) {
-                if (!p.bank_lent[b]) { p.lend_bank(int(b)); }
+                if (!p.bank_lent[b]) { p.lend_bank(int(b), /*lock_mutex=*/false); }
             }
             p.quiet_passes = 2;
         }

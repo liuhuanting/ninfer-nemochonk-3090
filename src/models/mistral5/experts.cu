@@ -284,8 +284,10 @@ __device__ __forceinline__ const unsigned char* pal1_load_tile_scales(
 // Parallel load + decode of a PAL2 or PAL1-2level tile's exact E8M0 scales into
 // `tile_scales[TileBlocks]`, returning the nibble plane base. Uses `scratch` (>= 2 * Warps words)
 // during PAL2 init only; PAL1-2level uses O(1) prefix lookups and zero scratch.
+// Marked __noinline__ so scale-header/bitmap setup registers do not inflate narrow_body's
+// steady-state FMA loop register count.
 template <int Blocks, int TileBlocks, int Threads>
-__device__ __forceinline__ const unsigned char* pal_load_tile_scales(
+__device__ __noinline__ const unsigned char* pal_load_tile_scales(
     const unsigned char* expert_base, int b_lo, int tid, int warp, int lane,
     unsigned char* tile_scales, unsigned* scratch) {
     if (*reinterpret_cast<const unsigned*>(expert_base) == kMxfp4Pal1Magic) {
@@ -812,7 +814,7 @@ __global__ void __launch_bounds__(128)
 // each sum one fused operation a column.
 // FUSED: 0 a plain call; 1 the up half of fused_narrow_kernel (signals `arrived` when done); 2
 // its down half (waits on `arrived`, then counts `done` and the last tile resets both flags).
-template <int K, int N, bool Up, int Tile, int KAhead, int FUSED>
+template <int K, int N, bool Up, int Tile, int KAhead, int FUSED, bool Pal = true>
 __device__ __forceinline__ void narrow_body(Weight base, const void* const* table, int count,
                                             const int* __restrict__ ids,
                                             const B* __restrict__ x, B* __restrict__ y,
@@ -865,18 +867,20 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
     const auto* expert_base =
         table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
               : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    constexpr int kTileBlocks = kTile * kSteps;
+    constexpr int kTileBlocks = Pal ? (kTile * kSteps) : 1;
     __shared__ __align__(16) unsigned char tile_scales[kTileBlocks];
-    __shared__ unsigned pal_scratch[2 * (kThreads / 32)];
-    const bool pal_active = table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
+    __shared__ unsigned pal_scratch[Pal ? (2 * (kThreads / 32)) : 1];
+    const bool pal_active = Pal && table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
     const unsigned char* pal_nib = nullptr;
     unsigned pal_nib_align       = 0u;
-    if (pal_active) {
-        pal_nib = pal_load_tile_scales<N * kSteps, kTileBlocks, kThreads>(
-            expert_base, row0 * kSteps, tid, warp, lane, tile_scales, pal_scratch);
-        pal_nib_align = unsigned(reinterpret_cast<std::uintptr_t>(pal_nib) & 3u);
+    if constexpr (Pal) {
+        if (pal_active) {
+            pal_nib = pal_load_tile_scales<N * kSteps, kTileBlocks, kThreads>(
+                expert_base, row0 * kSteps, tid, warp, lane, tile_scales, pal_scratch);
+            pal_nib_align = unsigned(reinterpret_cast<std::uintptr_t>(pal_nib) & 3u);
+        }
     }
-    const bool pal_aligned8  = pal_active && ((reinterpret_cast<std::uintptr_t>(pal_nib) & 7u) == 0u);
+    const bool pal_aligned8  = Pal && pal_active && ((reinterpret_cast<std::uintptr_t>(pal_nib) & 7u) == 0u);
     constexpr int kNibStride = kSteps * 16;
     // A row's kAhead PAL2 blocks are kAhead * 16 nibble bytes: 4 * kAhead words, one more when the
     // nibble stream is not word-aligned. Reuse `next` registers (kLoads * 2 >= kPalLoads).
@@ -887,41 +891,56 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
     static_assert(kLoads * 2 >= kPalLoads && (8 * kPalU2) % 32 == 0 && kLoads >= kPalU2Loads);
     const auto* w = expert_base + std::int64_t(row - own) * kStride; // the warp's first row
     const unsigned char* pal_row =
-        pal_active ? (pal_nib + std::int64_t(row - own) * kNibStride) : nullptr;
+        (Pal && pal_active) ? (pal_nib + std::int64_t(row - own) * kNibStride) : nullptr;
     const auto* w_pal_nib = reinterpret_cast<const unsigned*>(
         reinterpret_cast<std::uintptr_t>(pal_row) & ~std::uintptr_t(3));
     const auto* w_pal8 = reinterpret_cast<const uint2*>(pal_row);
-    // A lane's words of the warp's kAhead blocks: word t = 32 j + lane of the rows' 8 kWords.
-    int source[kLoads], target[kLoads];
+    // For Pal=false (pure raw) keep precomputed offsets in registers; for Pal=true compute raw
+    // offsets inside the cold fallback branch so offset arrays never inflate PAL register pressure.
+    int source[Pal ? 1 : kLoads], target[Pal ? 1 : kLoads];
+    if constexpr (!Pal) {
 #pragma unroll
-    for (int j = 0; j < kLoads; ++j) {
-        const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
-        source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
-        target[j]   = r * kRowPitch + 8 * word;
+        for (int j = 0; j < kLoads; ++j) {
+            const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
+            source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
+            target[j]   = r * kRowPitch + 8 * word;
+        }
     }
     unsigned char* tile = staged[warp];
     uint2 next[kLoads];
     const int pal_words = pal_nib_align ? kPalWords : 4 * kAhead;
     const auto fetch = [&](int first) {
-        if (pal_aligned8) {
+        if constexpr (Pal) {
+            if (pal_aligned8) {
 #pragma unroll
-            for (int j = 0; j < kPalU2Loads; ++j) {
-                const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
-                next[j] = __ldcs(w_pal8 + rr * (kNibStride / 8) + first * 2 + ww);
+                for (int j = 0; j < kPalU2Loads; ++j) {
+                    const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                    next[j] = __ldcs(w_pal8 + rr * (kNibStride / 8) + first * 2 + ww);
+                }
+                return;
             }
-            return;
-        }
-        if (pal_active) {
-            auto* next_pal = reinterpret_cast<unsigned*>(next);
+            if (pal_active) {
+                auto* next_pal = reinterpret_cast<unsigned*>(next);
 #pragma unroll
-            for (int j = 0; j < kPalLoads; ++j) {
-                const int t = 32 * j + lane;
-                if (t < 8 * kPalWords) {
-                    const int rr = t / kPalWords, ww = t % kPalWords;
-                    if (ww < pal_words) {
-                        next_pal[j] =
-                            __ldcs(w_pal_nib + rr * (kNibStride / 4) + first * 4 + ww);
+                for (int j = 0; j < kPalLoads; ++j) {
+                    const int t = 32 * j + lane;
+                    if (t < 8 * kPalWords) {
+                        const int rr = t / kPalWords, ww = t % kPalWords;
+                        if (ww < pal_words) {
+                            next_pal[j] =
+                                __ldcs(w_pal_nib + rr * (kNibStride / 4) + first * 4 + ww);
+                        }
                     }
+                }
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int t = 32 * j + lane;
+                if (t < 8 * kWords) {
+                    const int rr = t / kWords, ww = t % kWords;
+                    next[j] = __ldcs(reinterpret_cast<const uint2*>(
+                        w + rr * kStride + 8 * ww + first * kBlock));
                 }
             }
             return;
@@ -934,24 +953,35 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
         }
     };
     const auto stash = [&] {
-        if (pal_aligned8) {
+        if constexpr (Pal) {
+            if (pal_aligned8) {
 #pragma unroll
-            for (int j = 0; j < kPalU2Loads; ++j) {
-                const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
-                *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
+                for (int j = 0; j < kPalU2Loads; ++j) {
+                    const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                    *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
+                }
+                return;
             }
-            return;
-        }
-        if (pal_active) {
-            const auto* next_pal = reinterpret_cast<const unsigned*>(next);
+            if (pal_active) {
+                const auto* next_pal = reinterpret_cast<const unsigned*>(next);
 #pragma unroll
-            for (int j = 0; j < kPalLoads; ++j) {
-                const int t = 32 * j + lane;
-                if (t < 8 * kPalWords) {
-                    const int rr = t / kPalWords, ww = t % kPalWords;
-                    if (ww < pal_words) {
-                        *reinterpret_cast<unsigned*>(tile + rr * kRowPitch + 4 * ww) = next_pal[j];
+                for (int j = 0; j < kPalLoads; ++j) {
+                    const int t = 32 * j + lane;
+                    if (t < 8 * kPalWords) {
+                        const int rr = t / kPalWords, ww = t % kPalWords;
+                        if (ww < pal_words) {
+                            *reinterpret_cast<unsigned*>(tile + rr * kRowPitch + 4 * ww) = next_pal[j];
+                        }
                     }
+                }
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int t = 32 * j + lane;
+                if (t < 8 * kWords) {
+                    const int rr = t / kWords, ww = t % kWords;
+                    *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
                 }
             }
             return;
@@ -981,13 +1011,18 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
                 fetch(0);
             }
             const unsigned char* mine = tile + own * kRowPitch;
-            const unsigned char* row_scales = tile_scales + local_row * kSteps + first;
+            const unsigned char* row_scales = Pal ? (tile_scales + local_row * kSteps + first) : nullptr;
             // Unrolled by two only: at kAhead 16 a full unroll takes the down kernel to 253
             // registers (two blocks an SM, from three at 164) in staged-load live ranges.
 #pragma unroll 2
             for (int i = 0; i < kAhead; ++i) {
                 unsigned codes;
-                if (pal_aligned8) {
+                if constexpr (!Pal) {
+                    const int at        = i * kBlock + 1 + 4 * quarter;
+                    const unsigned low  = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    codes               = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                } else if (pal_aligned8) {
                     codes = *reinterpret_cast<const unsigned*>(mine + i * 16 + 4 * quarter);
                 } else {
                     const int at = pal_active
@@ -997,8 +1032,9 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
                     const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
                     codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
                 }
-                const unsigned exp = pal_active ? unsigned(row_scales[i]) : unsigned(mine[i * kBlock]);
-                const float s      = block_scale(exp);
+                const unsigned exp =
+                    (Pal && pal_active) ? unsigned(row_scales[i]) : unsigned(mine[i * kBlock]);
+                const float s = block_scale(exp);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned a, b;
@@ -1058,13 +1094,14 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
     }
 }
 
-template <int K, int N, bool Up, int Tile = 32, int KAhead = 8>
+template <int K, int N, bool Up, int Tile = 32, int KAhead = 8, bool Pal = true>
 __global__ void __launch_bounds__(Tile * 4)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y,
                   const std::uint32_t* __restrict__ pal2_mask) {
-    narrow_body<K, N, Up, Tile, KAhead, 0>(base, table, count, ids, x, y, pal2_mask, blockIdx.y,
-                                           blockIdx.x, int(gridDim.y), nullptr, nullptr, 0, 0);
+    narrow_body<K, N, Up, Tile, KAhead, 0, Pal>(base, table, count, ids, x, y, pal2_mask,
+                                                blockIdx.y, blockIdx.x, int(gridDim.y), nullptr,
+                                                nullptr, 0, 0);
 }
 
 // One launch a stage: blocks [pair 0's up tiles, pair 0's down tiles, pair 1's, ...]. A down
@@ -1203,21 +1240,26 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    // The down products (K = width, 128 steps) stage 16 blocks at a time (8 rounds a row); the up
-    // products keep 8 (K = latent is 24 steps, which 16 does not divide).
-    narrow_kernel<latent, width, true>
-        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(
-            l.w1, table, count, ids, input, intermediate, pal2_mask);
-    // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
-    // projection across more SMs. The resident stage keeps the wider tile.
-    if (n == 1 && sparse_stage) {
-        narrow_kernel<width, latent, false, 16, 16>
-            <<<dim3(latent / 16, selected), 64, 0, stream>>>(
-                l.w2, table, count, ids, intermediate, products, pal2_mask);
+    const auto launch_narrow = [&]<bool Pal>() {
+        narrow_kernel<latent, width, true, 32, 8, Pal>
+            <<<dim3(width / 32, n * selected), 128, 0, stream>>>(
+                l.w1, table, count, ids, input, intermediate, pal2_mask);
+        // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
+        // projection across more SMs. The resident stage keeps the wider tile.
+        if (n == 1 && sparse_stage) {
+            narrow_kernel<width, latent, false, 16, 16, Pal>
+                <<<dim3(latent / 16, selected), 64, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+        } else {
+            narrow_kernel<width, latent, false, 32, 16, Pal>
+                <<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+        }
+    };
+    if (table && pal2_mask) {
+        launch_narrow.template operator()<true>();
     } else {
-        narrow_kernel<width, latent, false, 32, 16>
-            <<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-                l.w2, table, count, ids, intermediate, products, pal2_mask);
+        launch_narrow.template operator()<false>();
     }
     CUDA_CHECK(cudaGetLastError());
 }
