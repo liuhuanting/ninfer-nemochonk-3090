@@ -44,6 +44,9 @@ inline constexpr const char* kHybridExpertHelp =
     "                                which N replaces)\n"
     "  --route-trace PATH           Mistral 5: record routes and GPU activity to a new file\n"
     "  --expert-direct-io           Mistral 5: Linux direct I/O for cold expert misses\n"
+    "  --expert-pal2                Mistral 5 host experts: compact them in-place as\n"
+    "                                PAL2-bitmap (lossless 2-bit scale palette, raw E2M1\n"
+    "                                nibbles, inline CPU/GPU decode, zero staging)\n"
     "  --expert-rans                Mistral 5 host experts: pin them NMR1-compressed\n"
     "                                (lossless MXFP4 rANS, GPU-decoded) in the same host\n"
     "                                budget, so more experts stay off the NVMe\n"
@@ -158,6 +161,8 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
     } else if (option == "--route-trace") {
         out.route_trace = std::string(value());
         if (out.route_trace.empty()) throw std::invalid_argument("--route-trace requires a path");
+    } else if (option == "--expert-pal2") {
+        out.expert_pal2 = true;
     } else if (option == "--expert-rans") {
         out.expert_rans = true;
     } else if (option == "--expert-rans-cache") {

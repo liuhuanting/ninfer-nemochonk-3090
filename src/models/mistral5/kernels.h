@@ -79,11 +79,11 @@ std::size_t expert_workspace_bytes(int n);
 // The products of a call of fewer than grouped_pairs pairs.
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse = false);
+                    bool sparse = false, const std::uint32_t* pal2_mask = nullptr);
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  cudaStream_t stream);
@@ -96,7 +96,7 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
              cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;

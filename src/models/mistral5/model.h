@@ -99,6 +99,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             bool host_embedding, std::uint32_t lookup_tokens,
                             bool expert_rans, const std::filesystem::path& rans_cache,
                             DeviceContext& device,
-                            const StartupObserver* observer);
+                            const StartupObserver* observer,
+                            bool expert_pal2 = false);
 
 } // namespace ninfer::models::mistral5

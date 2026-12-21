@@ -45,6 +45,10 @@ struct ExpertBlob {
     // bytes at `pinned` (a host compressed arena) or in `extents` (a sidecar file), decoded
     // on the device into the raw slot a copy would have filled. Zero: stored verbatim.
     std::uint64_t stored_bytes = 0;
+    // Inline PAL2-bitmap payload (core/mxfp4_pal2.h): `bytes` raw MXFP4 bytes stored in
+    // this many bytes with raw E2M1 nibbles, copied verbatim to VRAM and decoded inline
+    // by the CPU/GPU kernels with zero staging buffer or extra kernel launch. 0: not PAL2.
+    std::uint64_t pal2_bytes = 0;
     // The stored size of the `origin` payload in the same sense (0: the origin is raw), so
     // an idle pin exchange can hand an arena expert back to its file source exactly.
     std::uint64_t origin_stored = 0;
@@ -82,6 +86,8 @@ public:
         // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`;
         // empty when the delivery has no compressed experts.
         std::span<const std::vector<std::uint32_t>> rans;
+        // pal2[i][b]: PAL2-bitmap stored size of blobs[i][b] when inline-encoded, else 0.
+        std::span<const std::vector<std::uint32_t>> pal2;
     };
 
     struct Done {
@@ -335,6 +341,9 @@ public:
     void await(cudaStream_t stream);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
+    // Optional device bitmask [blob][ceil(experts/32)] marking VRAM-held experts stored as
+    // PAL2-bitmap (1 = PAL2, 0 = raw). Null when the delivery holds no PAL2 blobs.
+    [[nodiscard]] const std::uint32_t* pal2_mask(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of
     // tables(layer)). A narrow call reads a lent expert as cached; a wide one copies it again.
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;

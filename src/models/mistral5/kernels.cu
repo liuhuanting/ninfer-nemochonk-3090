@@ -797,11 +797,13 @@ void moe(const Layer& l, const void* const* table, const int* ids, const float* 
 
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const std::uint32_t* pal2_mask) {
     if (n * selected >= grouped_pairs) {
-        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream);
+        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream,
+                        pal2_mask);
     } else {
-        narrow_experts(l, table, count, ids, input, intermediate, products, n, stream);
+        narrow_experts(l, table, count, ids, input, intermediate, products, n, stream, false,
+                       pal2_mask);
     }
 }
 

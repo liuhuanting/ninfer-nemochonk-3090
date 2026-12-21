@@ -2,6 +2,7 @@
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
+#include "core/mxfp4_pal2.h"
 #include "core/mxfp4_rans.h"
 #include "models/mistral5/activation.h"
 #include "models/mistral5/cpu_rows.h"
@@ -11,6 +12,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::models::mistral5 {
@@ -111,6 +113,65 @@ void rows(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
 } // namespace
 
 void cpu_rows_scalar(const CpuRowsCall& call) {
+    if (call.pal2_bytes != 0) {
+        if (call.pal2_bytes < sizeof(Mxfp4Pal2Header)) {
+            throw std::runtime_error("PAL2: invalid scalar blob size");
+        }
+        Mxfp4Pal2Header header{};
+        std::memcpy(&header, call.weights, sizeof(header));
+        const std::uint32_t blocks = mxfp4_pal2_blocks_from_stored(header, call.pal2_bytes);
+        if (blocks == 0) { throw std::runtime_error("PAL2: corrupt scalar header"); }
+        const bool raw_scales = (header.flags & kMxfp4Pal2FlagRaw) != 0;
+        const std::uint8_t* nibbles =
+            call.weights + mxfp4_pal2_nibble_offset(blocks, header.esc_count, header.flags);
+        const std::uint8_t* raw_sc  = raw_scales ? call.weights + kMxfp4Pal2HeaderBytes : nullptr;
+        const std::uint8_t* indices = raw_scales ? nullptr : call.weights + mxfp4_pal2_index_offset();
+        const std::uint8_t* bitmap  = raw_scales ? nullptr : call.weights + mxfp4_pal2_bitmap_offset(blocks);
+        const std::uint8_t* escapes = raw_scales ? nullptr : call.weights + mxfp4_pal2_escape_offset(blocks);
+        const std::uint32_t k_steps = std::uint32_t(call.k / 32);
+        const std::uint32_t start_esc =
+            raw_scales ? 0 : mxfp4_pal2_prefix_escapes(bitmap, std::uint32_t(call.begin) * k_steps);
+        for (int c = 0; c < call.columns; ++c) {
+            std::uint32_t esc_pos = start_esc;
+            for (int r = call.begin; r < call.end; ++r) {
+                const std::uint32_t row_blk = std::uint32_t(r) * k_steps;
+                const std::uint8_t* w = nibbles + std::int64_t(row_blk) * kMxfp4Pal2NibbleBytes;
+                float lane[32]        = {};
+                for (std::uint32_t s = 0; s < k_steps; ++s, w += kMxfp4Pal2NibbleBytes) {
+                    const std::uint32_t blk = row_blk + s;
+                    std::uint8_t exp = 0;
+                    if (raw_scales) {
+                        exp = raw_sc[blk];
+                    } else if ((bitmap[blk >> 3] >> (blk & 7u)) & 1u) {
+                        if (esc_pos >= header.esc_count) {
+                            throw std::runtime_error("PAL2: scalar escape overrun");
+                        }
+                        exp = escapes[esc_pos++];
+                    } else {
+                        exp = header.palette[(indices[blk >> 2] >> (2u * (blk & 3u))) & 3u];
+                    }
+                    const float scale =
+                        exp ? std::bit_cast<float>(std::uint32_t(exp) << 23) : 0x1p-127F;
+                    for (int j = 0; j < 32; ++j) {
+                        constexpr float kValues[16] = {0.F,  .5F,  1.F,  1.5F,  2.F,  3.F,  4.F,  6.F,
+                                                       -0.F, -.5F, -1.F, -1.5F, -2.F, -3.F, -4.F, -6.F};
+                        const unsigned code = unsigned(w[j % 16]) >> (j / 16 * 4) & 15U;
+                        lane[j] = std::fma(kValues[code] * scale, call.x[c][int(s) * 32 + j], lane[j]);
+                    }
+                }
+                for (int n = 16; n; n /= 2) {
+                    for (int j = 0; j < n; ++j) {
+                        lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
+                    }
+                }
+                const float sum = call.activate ? expert_relu2(lane[0]) : lane[0];
+                const auto bits = std::bit_cast<std::uint32_t>(sum);
+                call.out[c][r] =
+                    std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);
+            }
+        }
+        return;
+    }
     const std::int64_t stride = std::int64_t(call.k / 32) * kMxfp4Block;
     for (int c = 0; c < call.columns; ++c) {
         for (int r = call.begin; r < call.end; ++r) {
@@ -175,10 +236,18 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                                ? work.rans[i][b]
                                : 0;
                 };
+                const auto pal2_of = [&](std::size_t b) {
+                    return work.pal2.size() == work.blobs.size() &&
+                                   work.pal2[i].size() > b
+                               ? work.pal2[i][b]
+                               : 0;
+                };
                 groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
                                    reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]),
                                    rans_of(0),
                                    rans_of(1),
+                                   pal2_of(0),
+                                   pal2_of(1),
                                    {},
                                    0,
                                    columns});
@@ -201,7 +270,8 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             call.begin    = task.begin;
             call.end      = task.end;
             call.columns  = g.size;
-            call.activate = up;
+            call.activate   = up;
+            call.pal2_bytes = up ? g.up_pal2 : g.down_pal2;
             for (int c = 0; c < g.size; ++c) {
                 call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / selected) * latent
                                             : middle_.data() + (g.at + c) * width;

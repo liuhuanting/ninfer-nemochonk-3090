@@ -632,7 +632,7 @@ struct Executor::Impl {
             if (options.sequences == 1 && options.expert_lock && ranges.empty())
                 for (auto& expert : layer.experts)
                     for (auto& blob : expert)
-                        if (!blob.stored_bytes)
+                        if (!blob.stored_bytes && !blob.pal2_bytes)
                             blob.movable_pin = const_cast<void*>(blob.pinned);
             sources.push_back(std::move(layer));
         }
@@ -1273,17 +1273,18 @@ struct Executor::Impl {
     static void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
                               void* workspace, int n, cudaStream_t on) {
-        const auto table = from.tables(l.bank);
+        const auto table     = from.tables(l.bank);
+        const auto pal2_mask = from.pal2_mask(l.bank);
         if (narrow(n)) {
             kernels::narrow_experts(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                    on);
+                                    on, false, pal2_mask);
             from.await(on);
             kernels::narrow_experts(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                    on, true);
+                                    on, true, pal2_mask);
         } else {
             from.await(on);
             kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,
-                                     n, on);
+                                     n, on, pal2_mask);
         }
     }
 

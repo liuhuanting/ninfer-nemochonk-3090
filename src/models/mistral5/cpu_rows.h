@@ -19,6 +19,8 @@ struct CpuRowsCall {
     const float* x[kCpuColumns] = {};    // k values each
     float* out[kCpuColumns]     = {};    // out[c][r]
     bool activate               = false; // expert_relu2 of each sum
+    // PAL2-bitmap stored size when `weights` points at a PAL2 blob (0: raw MXFP4).
+    std::uint32_t pal2_bytes    = 0;
 };
 
 // Every sum rounds to BF16 last, ties to even.

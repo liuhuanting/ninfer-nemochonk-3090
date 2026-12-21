@@ -134,7 +134,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                       options.enable_vision,
                       options.embedding_residency == EmbeddingResidency::Host,
                       lookup_tokens, hybrid.expert_rans, hybrid.rans_cache, device,
-                      &options.startup_observer);
+                      &options.startup_observer, hybrid.expert_pal2);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {

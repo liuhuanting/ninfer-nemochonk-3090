@@ -5,6 +5,7 @@
 #include "core/weight_view.h"
 #include "models/expert_pinning.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/pal2_experts.h"
 #include "models/mistral5/rans_experts.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
@@ -207,7 +208,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
                             bool host_embedding, std::uint32_t lookup_tokens,
                             bool expert_rans, const std::filesystem::path& rans_cache,
-                            DeviceContext& device, const StartupObserver* observer) {
+                            DeviceContext& device, const StartupObserver* observer,
+                            bool expert_pal2) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -543,7 +545,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         constexpr std::uint64_t kHostHeadroom = 512ULL << 20;
         *host_bytes = *host_bytes > kHostHeadroom ? *host_bytes - kHostHeadroom : 0;
         std::fprintf(stderr, "Mistral 5: %shost budget %llu MiB (512 MiB headroom held)\n",
-                     expert_rans ? "NMR1 " : "",
+                     expert_pal2 ? "PAL2 " : (expert_rans ? "NMR1 " : ""),
                      static_cast<unsigned long long>(*host_bytes >> 20));
     }
     if (placement == ExpertResidency::Host) {
@@ -629,6 +631,10 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
+    }
+    if (expert_pal2 && placement == ExpertResidency::Host && !out.banks.empty()) {
+        pal2_compact_experts(reader, out.backing, out.banks, out.files, routing_profile,
+                             pinning_assumed);
     }
     if (expert_rans && placement == ExpertResidency::Host && !out.banks.empty()) {
         rans_compress_experts(reader, out.backing, out.banks, out.files, routing_profile,

@@ -17,6 +17,7 @@
 #include "core/compressed_arena.h"
 #include "core/mapped_host_copy.h"
 #include "core/memcpy_batch.h"
+#include "core/mxfp4_pal2.h"
 #include "core/mxfp4_rans.h"
 #include "core/mxfp4_rans_gpu.h"
 #include "core/pinned_memory.h"
@@ -300,6 +301,8 @@ struct ExpertDelivery::Impl {
     struct Layer {
         ExpertDeliveryLayer source;
         Storage tables;
+        std::size_t table_bytes = 0;
+        std::size_t pal2_words  = 0;
         std::unique_ptr<PinnedHostBuffer> mirror;
         // Whole-table uploads alternate between two pinned copies, so the mirror can change while
         // an earlier upload still reads its copy.
@@ -382,7 +385,8 @@ struct ExpertDelivery::Impl {
         std::uintptr_t region = 0;
         std::vector<ExpertExtent> extents;
         std::uint64_t bytes = 0;
-        std::uint64_t stored = 0; // NMR1 stored bytes of `bytes` raw bytes; 0: verbatim
+        std::uint64_t stored = 0; // NMR1/NMR2 stored bytes of `bytes` raw bytes; 0: verbatim
+        std::uint64_t pal2 = 0;   // PAL2-bitmap stored bytes (inline decode); 0: not PAL2
         std::uint64_t tail = 0;   // the blob's zero tail, for the decoder's guard
         // The compressed tier's key for this blob (~0: none), and the tier run holding its
         // stored bytes when a flush can decode from there instead of staging (~0: miss).
@@ -509,6 +513,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint64_t> tier_keys; // their directory keys, this flush
     };
     bool any_rans = false;
+    bool any_pal2 = false;
     RansStage rans_call, rans_round, rans_ahead;
     // The decode error word lives in mapped pinned memory: kernels flag it over the bus
     // and the service reads it after its stream finish, so checking costs no extra sync
@@ -653,13 +658,22 @@ struct ExpertDelivery::Impl {
                     if (!blob.bytes || (blob.pinned != nullptr) == !blob.extents.empty()) {
                         throw std::invalid_argument("expert delivery: choose pinned bytes or extents");
                     }
+                    if (blob.stored_bytes && blob.pal2_bytes) {
+                        throw std::invalid_argument("expert delivery: blob cannot be both rANS and PAL2");
+                    }
                     if (blob.stored_bytes && (blob.stored_bytes >= blob.bytes ||
                                               !mxfp4_rans_codable(blob.bytes))) {
                         throw std::invalid_argument("expert delivery: bad NMR1 stored size");
                     }
+                    if (blob.pal2_bytes && (blob.pal2_bytes >= blob.bytes ||
+                                            !mxfp4_pal2_codable(blob.bytes))) {
+                        throw std::invalid_argument("expert delivery: bad PAL2 stored size");
+                    }
                     any_rans |= blob.stored_bytes != 0;
+                    any_pal2 |= blob.pal2_bytes != 0;
                     const std::uint64_t stored =
-                        blob.stored_bytes ? blob.stored_bytes : blob.bytes;
+                        blob.stored_bytes ? blob.stored_bytes
+                                          : (blob.pal2_bytes ? blob.pal2_bytes : blob.bytes);
                     std::uint64_t extent_bytes = 0;
                     for (const auto& extent : blob.extents) {
                         if (extent.file >= paths.size() || !extent.bytes ||
@@ -753,7 +767,10 @@ struct ExpertDelivery::Impl {
             }
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
-            const auto bytes = count * spec.aliases.size() * sizeof(void*);
+            layer.table_bytes = count * spec.aliases.size() * sizeof(void*);
+            layer.pal2_words  = any_pal2 ? (count + 31) / 32 : 0;
+            const auto bytes  = layer.table_bytes +
+                               (any_pal2 ? blobs * layer.pal2_words * sizeof(std::uint32_t) : 0);
             layer.mirror = std::make_unique<PinnedHostBuffer>(bytes);
             std::memset(layer.mirror->data(), 0, bytes);
             for (int u = 0; u < 2; ++u) {
@@ -1340,10 +1357,22 @@ struct ExpertDelivery::Impl {
         auto& layer = layers[li];
         const auto n = layer.source.experts.size();
         auto** mirror = static_cast<const void**>(layer.mirror->data());
+        std::uint32_t* mask = any_pal2
+                                  ? reinterpret_cast<std::uint32_t*>(
+                                        static_cast<std::byte*>(layer.mirror->data()) +
+                                        layer.table_bytes)
+                                  : nullptr;
+        const auto& expert_blobs = layer.source.experts[std::size_t(e)];
         for (std::size_t a = 0; a < layer.source.aliases.size(); ++a) {
             const auto alias = layer.source.aliases[a];
             std::byte* blob = base(alias.blob);
             mirror[a * n + std::size_t(e)] = blob ? blob + alias.offset : nullptr;
+            if (mask) {
+                const bool is_pal2 = blob != nullptr && expert_blobs[alias.blob].pal2_bytes != 0;
+                std::uint32_t& word = mask[alias.blob * layer.pal2_words + (std::size_t(e) >> 5)];
+                const std::uint32_t bit = 1u << (std::uint32_t(e) & 31u);
+                word = is_pal2 ? (word | bit) : (word & ~bit);
+            }
         }
         layer.dirty = true;
     }
@@ -1507,7 +1536,8 @@ struct ExpertDelivery::Impl {
     // target continue it.
     void add_piece(std::byte* target, const ExpertBlob& blob,
                    std::uint64_t tier_key = ~0ULL) {
-        if (!pieces.empty() && !blob.stored_bytes && !pieces.back().stored) {
+        if (!pieces.empty() && !blob.stored_bytes && !pieces.back().stored &&
+            !blob.pal2_bytes && !pieces.back().pal2) {
             auto& last = pieces.back();
             const bool target_follows = last.target + last.bytes == target;
             if (target_follows && blob.pinned && last.pinned && blob.pinned_region != 0 &&
@@ -1539,6 +1569,7 @@ struct ExpertDelivery::Impl {
         piece.extents = blob.extents;
         piece.bytes = blob.bytes;
         piece.stored = blob.stored_bytes;
+        piece.pal2 = blob.pal2_bytes;
         piece.tail = blob.zero_tail;
         piece.tier_key = tier_key;
         if (blob.stored_bytes && tier_key != ~0ULL && rans_tier.growable) {
@@ -1878,15 +1909,16 @@ struct ExpertDelivery::Impl {
             if (piece.stored) {
                 stage_rans(piece, delta, stream);
             } else if (piece.pinned) {
+                const std::uint64_t copy_bytes = piece.pal2 ? piece.pal2 : piece.bytes;
                 pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
-                                  static_cast<std::size_t>(piece.bytes),
+                                  static_cast<std::size_t>(copy_bytes),
                                   reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
             } else {
                 transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
                 pinned.clear();
                 stage(piece, delta, stream);
             }
-            delta.copied_bytes += piece.stored ? piece.stored : piece.bytes;
+            delta.copied_bytes += piece.stored ? piece.stored : (piece.pal2 ? piece.pal2 : piece.bytes);
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
@@ -2051,11 +2083,13 @@ struct ExpertDelivery::Impl {
             std::uint64_t bytes = 0;
             std::uint64_t file_bytes = 0;
             for (const auto& blob : expert) {
-                // The cap counts wire bytes: an NMR1 blob crosses the bus compressed.
-                bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
+                // The cap counts wire bytes: a compressed blob crosses the bus compressed.
+                const std::uint64_t bsz = blob.stored_bytes ? blob.stored_bytes
+                                          : (blob.pal2_bytes ? blob.pal2_bytes : blob.bytes);
+                bytes += bsz;
                 if (blob.pinned) { continue; }
                 if (!direct) {
-                    file_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
+                    file_bytes += bsz;
                     continue;
                 }
                 for (const auto& extent : blob.extents) {
@@ -2147,6 +2181,9 @@ struct ExpertDelivery::Impl {
                     }
                     stage.cursor += need;
                     tier_retain(stage, key, at, blob.stored_bytes, !blob.pinned);
+                } else if (blob.pal2_bytes && blob.pinned) {
+                    transfer(rounds, target, blob.pinned, device_source(blob), blob.pal2_bytes,
+                             cudaMemcpyHostToDevice);
                 } else if (blob.pinned) {
                     transfer(rounds, target, blob.pinned, device_source(blob), blob.bytes,
                              cudaMemcpyHostToDevice);
@@ -2175,9 +2212,12 @@ struct ExpertDelivery::Impl {
                     delta.read_bytes += blob.bytes;
                 }
                 auto& written = slots[std::size_t(d.slot)].written[b];
-                if (written > blob.bytes) { zero(rounds, target + blob.bytes, written - blob.bytes); }
-                written = blob.bytes;
-                delta.copied_bytes += blob.stored_bytes ? blob.stored_bytes : blob.bytes;
+                if (!blob.pal2_bytes && written > blob.bytes) {
+                    zero(rounds, target + blob.bytes, written - blob.bytes);
+                }
+                written = blob.pal2_bytes ? blob.pal2_bytes : blob.bytes;
+                delta.copied_bytes += blob.stored_bytes ? blob.stored_bytes
+                                      : (blob.pal2_bytes ? blob.pal2_bytes : blob.bytes);
             }
         }
         if (any_rans) { launch_decode(rounds, rans_round, false); }
@@ -2331,13 +2371,15 @@ struct ExpertDelivery::Impl {
         const auto& layer = layers[li];
         std::vector<std::vector<const std::byte*>> blobs(cpu.size());
         std::vector<std::vector<std::uint32_t>> rans(cpu.size());
+        std::vector<std::vector<std::uint32_t>> pal2(cpu.size());
         std::vector<FileRead> reads;
         std::uint64_t file_bytes = 0;
         for (const auto e : cpu) {
             for (const auto& blob : layer.source.experts[std::size_t(e)]) {
                 file_bytes += blob.pinned
                                   ? 0
-                                  : (blob.stored_bytes ? blob.stored_bytes : blob.bytes);
+                                  : (blob.stored_bytes ? blob.stored_bytes
+                                                       : (blob.pal2_bytes ? blob.pal2_bytes : blob.bytes));
             }
         }
         cpu_bytes.resize(std::size_t(file_bytes));
@@ -2345,6 +2387,7 @@ struct ExpertDelivery::Impl {
         for (std::size_t i = 0; i < cpu.size(); ++i) {
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
                 rans[i].push_back(std::uint32_t(blob.stored_bytes));
+                pal2[i].push_back(std::uint32_t(blob.pal2_bytes));
                 if (blob.pinned) {
                     blobs[i].push_back(static_cast<const std::byte*>(blob.pinned));
                     continue;
@@ -2457,6 +2500,7 @@ struct ExpertDelivery::Impl {
         work.experts  = cpu;
         work.blobs    = blobs;
         work.rans     = rans;
+        work.pal2     = pal2;
         work.ids      = {ids, pairs};
         work.inputs   = static_cast<const std::byte*>(host_inputs->data());
         work.products = static_cast<std::byte*>(host_products->data());
@@ -3227,6 +3271,12 @@ void ExpertDelivery::await(cudaStream_t stream) {
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
     return static_cast<const void* const*>(impl_->layers.at(layer).tables.p);
 }
+const std::uint32_t* ExpertDelivery::pal2_mask(std::size_t layer) const {
+    if (!impl_->any_pal2) { return nullptr; }
+    const auto& l = impl_->layers.at(layer);
+    return reinterpret_cast<const std::uint32_t*>(
+        static_cast<const std::byte*>(l.tables.p) + l.table_bytes);
+}
 ExpertRouteBias ExpertDelivery::route_bias(std::size_t layer, float bias) const {
     const auto low = reinterpret_cast<std::uintptr_t>(impl_->cache.p);
     return {.tables = tables(layer),
@@ -3294,7 +3344,7 @@ std::size_t ExpertDelivery::idle_rebalance() {
                     })) cold.emplace_back(recent, l, int(e));
             } else if (recent >= 4 &&
                        std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
-                           return !b.stored_bytes && b.movable_pin && !b.origin.empty();
+                           return !b.stored_bytes && !b.pal2_bytes && b.movable_pin && !b.origin.empty();
                        })) hot.emplace_back(-recent, l, int(e));
             else if (recent >= 4 &&
                      std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {

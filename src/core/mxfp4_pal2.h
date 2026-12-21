@@ -95,6 +95,25 @@ static_assert(sizeof(Mxfp4Pal2DirEntry) == 16);
     return mxfp4_pal2_nibble_offset(blocks, esc_count, flags) + blocks * kMxfp4Pal2NibbleBytes;
 }
 
+// Recovers exact block count from a validated PAL2 header + stored size (0 if inconsistent).
+[[nodiscard]] NINFER_PAL2_HD constexpr std::uint32_t mxfp4_pal2_blocks_from_stored(
+    const Mxfp4Pal2Header& header, std::uint32_t stored_bytes) noexcept {
+    if (header.magic != kMxfp4Pal2Magic || (header.flags & ~kMxfp4Pal2FlagRaw) != 0) { return 0; }
+    if (header.reserved[0] || header.reserved[1] || header.reserved[2]) { return 0; }
+    if (header.flags & kMxfp4Pal2FlagRaw) {
+        if (header.esc_count != 0 || stored_bytes <= kMxfp4Pal2HeaderBytes) { return 0; }
+        const std::uint32_t body = stored_bytes - kMxfp4Pal2HeaderBytes;
+        if (body % kMxfp4Pal2BlockBytes != 0) { return 0; }
+        const std::uint32_t blocks = body / kMxfp4Pal2BlockBytes;
+        return (blocks != 0 && (blocks % 8u) == 0) ? blocks : 0;
+    }
+    if (stored_bytes <= kMxfp4Pal2HeaderBytes + header.esc_count) { return 0; }
+    const std::uint32_t body = stored_bytes - kMxfp4Pal2HeaderBytes - header.esc_count;
+    if (body % 131u != 0) { return 0; }
+    const std::uint32_t blocks = (body / 131u) * 8u;
+    return (blocks != 0 && header.esc_count <= blocks) ? blocks : 0;
+}
+
 [[nodiscard]] NINFER_PAL2_HD constexpr bool mxfp4_pal2_codable(std::uint64_t raw_bytes) noexcept {
     return raw_bytes != 0 && raw_bytes % kMxfp4Pal2BlockBytes == 0 &&
            (raw_bytes / kMxfp4Pal2BlockBytes) % 8u == 0 &&
