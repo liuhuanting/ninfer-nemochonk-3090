@@ -1092,6 +1092,16 @@ struct SequenceCore<Instance>::Impl {
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                     store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint);
                 }
+                // The turn closure is where this conversation forks: the next turn either keeps it
+                // or departs from it. Keep the state there as an image while the snapshot holds
+                // it. A recurrent state rewinds only to the position it is held at, and the
+                // checkpoints land on prompt steps, so a prompt departing from the closure would
+                // otherwise find no prefix of its own in the store and compute the session again.
+                // (#547's departure images serve the requests after a departure; this serves the
+                // departure itself.)
+                if (slot.anchor_path == PrefixReusePath::PrivateTurnClosure && !slot.disposable) {
+                    store_image(s, slot.anchor, &slot.snapshot, PrefixReusePath::PrivateLongAnchor);
+                }
                 executor.restore(s, slot.snapshot);
                 slot.fed     = slot.anchor;
                 reused       = anchored;
