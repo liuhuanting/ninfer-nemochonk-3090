@@ -1511,10 +1511,10 @@ struct ExpertDelivery::Impl {
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto& blob = layers[li].source.experts[std::size_t(e)][b];
             add_piece(base + slot_offset[b], blob, tier_key_of(li, e, b));
-            if (written[b] > blob.bytes) {
+            if (!blob.pal2_bytes && written[b] > blob.bytes) {
                 zeroes.push_back({base + slot_offset[b] + blob.bytes, written[b] - blob.bytes});
             }
-            written[b] = blob.bytes;
+            written[b] = blob.pal2_bytes ? blob.pal2_bytes : blob.bytes;
         }
         point_lent(li, e, l);
         ++delta.lent_admissions;
@@ -2329,7 +2329,7 @@ struct ExpertDelivery::Impl {
         std::vector<StagedCopy> copies_to_make;
         copies_to_make.reserve(expert.size());
         for (std::size_t b = 0; b < expert.size(); ++b) {
-            const auto bytes = expert[b].bytes;
+            const auto bytes = expert[b].pal2_bytes ? expert[b].pal2_bytes : expert[b].bytes;
             copies_to_make.push_back({slot_blob(s, b),
                                       reinterpret_cast<const std::uint8_t*>(bank_blob(bank, li, e, b)),
                                       static_cast<std::size_t>(bytes)});
@@ -2435,7 +2435,7 @@ struct ExpertDelivery::Impl {
                                              [](const Piece& piece) { return piece.stored != 0; });
         if (!direct && !reads.empty()) {
             for (const auto& piece : pieces) {
-                if (!piece.pinned) { dma_disk_bytes += piece.bytes; }
+                if (!piece.pinned) { dma_disk_bytes += piece.pal2 ? piece.pal2 : piece.bytes; }
             }
         }
         // NMR1 pieces cannot take the small-DMA fast path below (their decodes launch
@@ -2449,10 +2449,11 @@ struct ExpertDelivery::Impl {
             pinned.reserve(pieces.size());
             for (const auto& piece : pieces) {
                 if (piece.pinned) {
+                    const std::uint64_t copy_bytes = piece.pal2 ? piece.pal2 : piece.bytes;
                     pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
-                                      static_cast<std::size_t>(piece.bytes),
+                                      static_cast<std::size_t>(copy_bytes),
                                       reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
-                    delta.copied_bytes += piece.bytes;
+                    delta.copied_bytes += copy_bytes;
                 }
             }
             transfer_batch(copies, pinned, cudaMemcpyHostToDevice);
@@ -2463,7 +2464,7 @@ struct ExpertDelivery::Impl {
                 for (const auto& piece : pieces) {
                     if (!piece.pinned) {
                         stage(piece, delta, copies);
-                        delta.copied_bytes += piece.bytes;
+                        delta.copied_bytes += piece.pal2 ? piece.pal2 : piece.bytes;
                     }
                 }
             }
