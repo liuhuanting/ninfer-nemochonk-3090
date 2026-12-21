@@ -3202,6 +3202,16 @@ struct ExpertDelivery::Impl {
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
         std::vector<std::int32_t> fxs_picked;
+        const auto fxs_flush_mid_layer = [&] {
+            if (!pieces.empty() || !fxs_d2h_copies.empty() ||
+                !fxs_d2h_pending.empty() || !fxs_host_release.empty()) {
+                fxs_issue_d2h();
+                flush_pieces(delta, copies);
+                finish(copies);
+                fxs_commit_swaps();
+                fxs_picked.clear();
+            }
+        };
         const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
@@ -3268,17 +3278,60 @@ struct ExpertDelivery::Impl {
                     in_off1  = nb > 1 ? aligned(in_len[0]) : 0;
                     in_total = nb > 1 ? in_off1 + in_len[1] : in_len[0];
                 }
-                if (can_admit && fxs_free_vram_count(layer.pool) == 0 &&
-                    !fxs_d2h_pending.empty()) {
-                    fxs_commit_d2h_only();
+                if (can_admit && fxs_free_vram_count(layer.pool) == 0) {
+                    fxs_flush_mid_layer();
+                }
+                if (can_admit && fxs_free_vram_count(layer.pool) == 0) {
+                    // Extreme pressure fallback (e.g., many SSD misses in one narrow call after
+                    // KV shrink when all free host slots are full): evict coldest non-routed SLRU
+                    // victim back to its file origin so a narrow call never touches a lent bank.
+                    const auto drop_scan = [&](std::int32_t start) -> std::int32_t {
+                        for (std::int32_t uid = start; uid >= 0;
+                             uid = fxs_nodes[std::size_t(uid)].prev) {
+                            const bool vlent = std::size_t(uid) >= slots.size();
+                            const std::int32_t vidx =
+                                vlent ? uid - std::int32_t(slots.size()) : uid;
+                            if (vlent && (!per_bank || !bank_lent[std::uint32_t(vidx) / per_bank])) {
+                                continue;
+                            }
+                            if (!vlent && (slots[std::size_t(vidx)].pending ||
+                                           slots[std::size_t(vidx)].pool != layer.pool)) {
+                                continue;
+                            }
+                            const std::int32_t vl = vlent ? lent_slots[std::size_t(vidx)].layer
+                                                          : slots[std::size_t(vidx)].layer;
+                            const std::int32_t ve = vlent ? lent_slots[std::size_t(vidx)].expert
+                                                          : slots[std::size_t(vidx)].expert;
+                            if (vl < 0 || ve < 0) { continue; }
+                            if (std::size_t(vl) == li && call_routed[std::size_t(ve)]) { continue; }
+                            slru_remove(uid);
+                            if (vlent) {
+                                point_nowhere(std::size_t(vl), ve);
+                                ++delta.lent_evictions;
+                            } else {
+                                evict(vidx, delta);
+                            }
+                            fxs_push_free_vram(vlent, vidx);
+                            return uid;
+                        }
+                        return -1;
+                    };
+                    if (drop_scan(fxs_prob_tail) < 0) { (void)drop_scan(fxs_prot_tail); }
                 }
                 if (can_admit && fxs_free_vram_count(layer.pool) > 0) {
                     const auto [dst_is_lent, dst_idx] = fxs_pop_free_vram(layer.pool);
                     // Replenish the VRAM free reserve via concurrent D2H of the coldest SLRU
-                    // victim when free VRAM dips below fxs_reserve_target().
+                    // victim when free VRAM dips below fxs_reserve_target(). If host swap slots
+                    // ran dry mid-layer (e.g. a medium narrow prompt with >48 misses), flush the
+                    // batch so completed H2D sources immediately return to fxs_host->free_slots.
                     if (fxs_free_vram_count(layer.pool) < fxs_reserve_target()) {
                         std::int32_t h_dst[2]{-1, -1};
-                        const auto v_uid = fxs_pick_victim(li, layer.pool, fxs_picked, h_dst);
+                        auto v_uid = fxs_pick_victim(li, layer.pool, fxs_picked, h_dst);
+                        if (v_uid < 0 &&
+                            (!fxs_host_release.empty() || !fxs_d2h_pending.empty())) {
+                            fxs_flush_mid_layer();
+                            v_uid = fxs_pick_victim(li, layer.pool, fxs_picked, h_dst);
+                        }
                         if (v_uid >= 0) {
                             fxs_picked.push_back(v_uid);
                             slru_remove(v_uid);
@@ -3466,7 +3519,18 @@ struct ExpertDelivery::Impl {
             }
         };
         if (!to_bank.empty()) {
-            if (k < 0) { k = pick_bank(-1); }
+            if (k < 0) {
+                k = pick_bank(-1);
+                if (!wide && bank_lent[std::size_t(k)]) {
+                    const int other = 1 - k;
+                    if (bank_state.size() == 2 && !bank_lent[std::size_t(other)]) {
+                        k = other;
+                    } else {
+                        throw std::logic_error(
+                            "expert delivery: narrow call cannot claim a lent bank");
+                    }
+                }
+            }
             if (k != held) { claim_bank(k, li); }
             fill_bank(k, li, to_bank);
         }
