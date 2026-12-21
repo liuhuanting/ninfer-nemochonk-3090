@@ -10,7 +10,7 @@ namespace {
 
 constexpr int kWarps      = 8;
 constexpr int kChunk      = 512;
-constexpr int kWarpsV2    = 4;
+constexpr int kWarpsV2    = 1;
 constexpr int kRingV2     = 1024; // 2 x 512 uint16_t power-of-two double-buffered ring
 constexpr int kHalfV2     = 512;
 
@@ -25,7 +25,6 @@ struct Tables {
 struct TablesV2 {
     std::uint16_t scale_ends[256];
     std::uint16_t code_ends[5][16];
-    std::uint32_t code_lo_freq[5][16]; // lo | (freq << 16)
     std::uint8_t seg_scales[kWarpsV2][kMxfp4RestartV2];
     std::uint16_t renorm[kWarpsV2][kRingV2];
 };
@@ -289,13 +288,8 @@ __global__ void __launch_bounds__(kWarpsV2 * 32)
     for (int i = int(threadIdx.x); i < 256; i += int(blockDim.x)) {
         tables.scale_ends[i] = hdr_u16[i];
     }
-    if (int(threadIdx.x) < 80) {
-        const int c = int(threadIdx.x) >> 4;
-        const int k = int(threadIdx.x) & 15;
-        const std::uint16_t hi = hdr_u16[256 + c * 16 + k];
-        const std::uint16_t lo = k ? hdr_u16[256 + c * 16 + k - 1] : 0u;
-        tables.code_ends[c][k]    = hi;
-        tables.code_lo_freq[c][k] = std::uint32_t(lo) | (std::uint32_t(hi - lo) << 16);
+    for (int i = int(threadIdx.x); i < 80; i += int(blockDim.x)) {
+        tables.code_ends[i >> 4][i & 15] = hdr_u16[256 + i];
     }
     __syncthreads();
 
@@ -334,7 +328,8 @@ __global__ void __launch_bounds__(kWarpsV2 * 32)
         int prev_ctx = -1;
         std::uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
         std::uint32_t e8 = 0, e9 = 0, e10 = 0, e11 = 0, e12 = 0, e13 = 0, e14 = 0;
-        for (std::uint32_t b = 0; b < kMxfp4RestartV2; ++b) {
+        std::uint8_t* out_b = out;
+        for (std::uint32_t b = 0; b < kMxfp4RestartV2; ++b, out_b += kMxfp4BlockBytes) {
             if ((b & 7u) == 0u) { renorm.maybe_refill(); }
             const std::uint8_t sc = seg_sc[b];
             const int ctx         = mxfp4_context(sc);
@@ -347,23 +342,31 @@ __global__ void __launch_bounds__(kWarpsV2 * 32)
                 prev_ctx = ctx;
             }
             const std::uint32_t slot = x & 4095u;
-            const std::uint32_t s =
-                std::uint32_t(slot >= e0) + std::uint32_t(slot >= e1) +
-                std::uint32_t(slot >= e2) + std::uint32_t(slot >= e3) +
-                std::uint32_t(slot >= e4) + std::uint32_t(slot >= e5) +
-                std::uint32_t(slot >= e6) + std::uint32_t(slot >= e7) +
-                std::uint32_t(slot >= e8) + std::uint32_t(slot >= e9) +
-                std::uint32_t(slot >= e10) + std::uint32_t(slot >= e11) +
-                std::uint32_t(slot >= e12) + std::uint32_t(slot >= e13) +
-                std::uint32_t(slot >= e14);
-            const std::uint32_t lf = tables.code_lo_freq[ctx][s];
-            x = (x >> 12) * (lf >> 16) + slot - (lf & 0xFFFFu);
+            // 4-level branchless register binary tree: yields (s, lo, hi) with zero SMEM reads.
+            const bool r1          = slot >= e7;
+            const std::uint32_t a0 = r1 ? e8  : e0, a1 = r1 ? e9  : e1, a2 = r1 ? e10 : e2;
+            const std::uint32_t a3 = r1 ? e11 : e3, a4 = r1 ? e12 : e4, a5 = r1 ? e13 : e5;
+            const std::uint32_t a6 = r1 ? e14 : e6;
+            const std::uint32_t lo1 = r1 ? e7 : 0u;
+            const std::uint32_t hi1 = r1 ? 4096u : e7;
+            const bool r2          = slot >= a3;
+            const std::uint32_t b0 = r2 ? a4 : a0, b1 = r2 ? a5 : a1, b2 = r2 ? a6 : a2;
+            const std::uint32_t lo2 = r2 ? a3 : lo1;
+            const std::uint32_t hi2 = r2 ? hi1 : a3;
+            const bool r3          = slot >= b1;
+            const std::uint32_t c0  = r3 ? b2 : b0;
+            const std::uint32_t lo3 = r3 ? b1 : lo2;
+            const std::uint32_t hi3 = r3 ? hi2 : b1;
+            const bool r4          = slot >= c0;
+            const std::uint32_t lo = r4 ? c0 : lo3;
+            const std::uint32_t hi = r4 ? hi3 : c0;
+            const std::uint32_t s  = (std::uint32_t(r1) << 3) | (std::uint32_t(r2) << 2) |
+                                     (std::uint32_t(r3) << 1) | std::uint32_t(r4);
+            x = (x >> 12) * (hi - lo) + slot - lo;
             renorm.take(x, error);
             const std::uint32_t high = __shfl_sync(~0u, s, (lane + 16) & 31);
-            if (lane == 0) { out[b * kMxfp4BlockBytes] = sc; }
-            if (lane < 16) {
-                out[b * kMxfp4BlockBytes + 1 + lane] = std::uint8_t(s | (high << 4));
-            }
+            if (lane == 0) { *out_b = sc; }
+            if (lane < 16) { out_b[1 + lane] = std::uint8_t(s | (high << 4)); }
         }
         if (__ballot_sync(~0u, x != kMxfp4RansLower) != 0 || !renorm.drained()) {
             if (lane == 0) { atomicExch(error, 1u); }

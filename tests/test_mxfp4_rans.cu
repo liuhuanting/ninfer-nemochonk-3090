@@ -473,9 +473,9 @@ int nmr2_gpu_tests(const std::vector<std::vector<std::uint8_t>>& real) {
         for (std::uint32_t z = raw_bytes; z < raw_bytes + 512; ++z) { tail_ok &= got[z] == 0; }
         expect(tail_ok, "gpu nmr2 zero tail intact");
     }
-    // Warmup + latency sweep.
+    // Warmup GPU boost clocks + latency sweep.
     for (int w = 0; w < 10; ++w) {
-        mxfp4_rans_v2_decode_gpu(static_cast<const Mxfp4RansJob*>(dev_jobs.p), 1, segments,
+        mxfp4_rans_v2_decode_gpu(static_cast<const Mxfp4RansJob*>(dev_jobs.p), kBlobs, segments,
                                  error_word, nullptr);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
