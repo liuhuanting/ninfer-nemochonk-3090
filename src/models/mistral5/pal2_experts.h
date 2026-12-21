@@ -22,6 +22,7 @@ void pal2_compact_experts(const artifact::Reader& reader,
                           const std::vector<std::filesystem::path>& files,
                           const std::filesystem::path& routing_profile,
                           std::optional<std::uint64_t> assumed_cache,
-                          bool use_pal1 = false);
+                          bool use_pal1 = false,
+                          FxsHostPool* fxs_pool = nullptr);
 
 } // namespace ninfer::models::mistral5

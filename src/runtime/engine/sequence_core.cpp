@@ -3314,6 +3314,8 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     stats.experts.cache_read_bytes = experts.read_bytes - experts.miss_read_bytes;
     stats.experts.ram_miss_count = experts.ram_miss_count;
     stats.experts.file_miss_count = experts.file_miss_count;
+    stats.experts.fxs_swaps = experts.fxs_swaps;
+    stats.experts.fxs_d2h_bytes = experts.fxs_d2h_bytes;
     stats.experts.tier_cost_ratio = experts.tier_cost_ratio;
     stats.experts.admitted = experts.admissions + experts.lent_admissions;
     const auto memory = impl_->instance.executor->memory().experts;

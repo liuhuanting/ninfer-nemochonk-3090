@@ -1589,6 +1589,193 @@ int rans_delivery(DeviceContext& device, const std::filesystem::path& path) {
     return failed;
 }
 
+// FXS exclusive VRAM<->Host-RAM swap with zero-lock SLRU across persistent + lent VRAM slots,
+// CUDA Graph capture/replay, concurrent CPU-share host reads, wide-call bank reclaim, and
+// elastic shrink/grow: zero file misses during steady-state decode and bit-exact payloads.
+int fxs_exclusive(DeviceContext& device, const std::filesystem::path& path) {
+    if (vmm::granularity(device.device) == 0) { return 0; }
+    Fixture fixture(true, path, 0); // equal blob sizes across layers -> single pool
+    constexpr std::uint32_t kAlignedGu   = (kGu + 255u) / 256u * 256u;
+    constexpr std::uint32_t kHostSlotSz  = (kAlignedGu + kDown + 255u) / 256u * 256u;
+    constexpr std::size_t kPinnedExperts = 34; // bottom 34 experts in host RAM
+    constexpr std::size_t kFreeHostSlots = 8;
+    constexpr std::size_t kTotalHostSlots = kPinnedExperts + kFreeHostSlots;
+    PinnedHostBuffer host_arena(kTotalHostSlots * kHostSlotSz);
+    std::memset(host_arena.data(), 0, host_arena.size());
+    auto* arena_base = static_cast<std::byte*>(host_arena.data());
+    const auto region_key = reinterpret_cast<std::uintptr_t>(arena_base);
+    FxsHostPool host_pool;
+    host_pool.normal_bytes = kHostSlotSz;
+    host_pool.large_bytes  = kHostSlotSz;
+
+    // Populate bottom 34 experts (layers 0..3, higher expert ids first) into host swap slots;
+    // leave the top 30 experts unpinned so prime() loads them exclusively into VRAM.
+    std::size_t placed = 0;
+    for (int e = kExperts - 1; e >= 0 && placed < kPinnedExperts; --e) {
+        for (int l = 0; l < kLayers && placed < kPinnedExperts; ++l) {
+            auto& blobs = fixture.layers[std::size_t(l)].experts[std::size_t(e)];
+            std::byte* slot_ptr = arena_base + placed * kHostSlotSz;
+            for (int b = 0; b < 2; ++b) {
+                const std::uint64_t off = b ? kAlignedGu : 0;
+                for (std::uint64_t i = 0; i < blobs[std::size_t(b)].bytes; ++i) {
+                    slot_ptr[off + i] = std::byte(signature(l, e, b, i));
+                }
+                blobs[std::size_t(b)].origin        = blobs[std::size_t(b)].extents;
+                blobs[std::size_t(b)].extents.clear();
+                blobs[std::size_t(b)].pinned        = slot_ptr + off;
+                blobs[std::size_t(b)].pinned_region = region_key;
+            }
+            host_pool.slots.push_back(
+                FxsHostSlot{slot_ptr, nullptr, region_key, kHostSlotSz, 0u, l, e});
+            ++placed;
+        }
+    }
+    for (std::size_t i = 0; i < kFreeHostSlots; ++i) {
+        std::byte* slot_ptr = arena_base + (placed + i) * kHostSlotSz;
+        const auto idx = std::int32_t(host_pool.slots.size());
+        host_pool.slots.push_back(
+            FxsHostSlot{slot_ptr, nullptr, region_key, kHostSlotSz, 0u, -1, -1});
+        host_pool.free_slots[0].push_back(idx);
+    }
+
+    // CPU-share checker for step=0 equal-sized layers.
+    class EqualPairEcho final : public ExpertCpuProducts {
+    public:
+        bool supports(std::size_t) const override { return true; }
+        Done compute(const Work& work) override {
+            auto* out          = reinterpret_cast<std::int32_t*>(work.products);
+            const auto* inputs = reinterpret_cast<const std::int32_t*>(work.inputs);
+            for (std::size_t p = 0; p < work.ids.size(); ++p) {
+                out[p] = -1;
+                if (inputs[p] != work.ids[p]) { ++bad; }
+                for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                    if (work.experts[i] == work.ids[p]) { out[p] = work.ids[p]; }
+                }
+            }
+            for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                for (int b = 0; b < 2; ++b) {
+                    const auto bytes = b ? kDown : kGu;
+                    const auto* data =
+                        reinterpret_cast<const unsigned char*>(work.blobs[i][std::size_t(b)]);
+                    for (const std::uint64_t at : {std::uint64_t(0), bytes / 2, bytes - 1}) {
+                        if (data[at] != signature(int(work.layer), work.experts[i], b, at)) { ++bad; }
+                    }
+                }
+            }
+            ++calls;
+            return {work.ids.size() * 4, 1.0};
+        }
+        std::uint64_t bad = 0, calls = 0;
+    } echo;
+
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.top_k             = 4;
+    options.cache_bytes       = 2ULL << 20; // ~9 persistent slots + 30 lent slots = 39 VRAM slots
+    options.staging_bytes     = 256ULL << 10;
+    options.elastic           = true;
+    options.fxs               = true;
+    options.fxs_host          = &host_pool;
+    options.cpu.products      = &echo;
+    options.cpu.input_bytes   = kPairs * 4;
+    options.cpu.product_bytes = kPairs * 4;
+    options.cpu.share         = 0.25;
+    options.cpu.threads       = 2;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+
+    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts));
+    for (int l = 0; l < kLayers; ++l) {
+        for (int e = 0; e < kExperts; ++e) { profile[std::size_t(l)][std::size_t(e)] = 100 - e; }
+    }
+    delivery.prime(&profile);
+
+    DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+    failures.fill();
+    visited.fill();
+    cpu_pairs.fill();
+    const auto pass = [&](bool with_cpu) {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const ExpertDelivery::Input input{id, kPairs * 4};
+            const auto call =
+                with_cpu ? delivery.begin(l, id, kPairs, device.stream, {&input, 1})
+                         : delivery.begin(l, id, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            if (with_cpu) {
+                partition<<<kPairs / 256, 256, 0, device.stream>>>(
+                    id, call.cached_ids, call.missing_ids,
+                    static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(cpu_pairs.p));
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    std::vector<std::int32_t> routes(kPairs);
+    const auto route = [&](int first, int count) {
+        for (int p = 0; p < kPairs; ++p) { routes[p] = (first + p % count) % kExperts; }
+        ids.copy_from_host(routes.data(), ids.bytes);
+    };
+    // Warm kernels then capture CUDA Graph for narrow FXS decode passes with CPU share.
+    route(0, 4);
+    pass(true);
+    delivery.drain();
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass(true);
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    const auto before_decode = delivery.stats();
+    // Rotate through all 16 experts per layer across 16 passes -> forces continuous FXS D2H/H2D swaps.
+    for (int iter = 0; iter < 16; ++iter) {
+        route((iter * 3) % kExperts, 5);
+        CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+        delivery.drain();
+    }
+    const auto decode_delta = delivery.stats() - before_decode;
+
+    // Exercise wide call (reclaims banks) + elastic shrink/grow + return to narrow passes.
+    route(0, kExperts);
+    pass(false);
+    delivery.drain();
+    (void)delivery.shrink_cache(vmm::granularity(device.device));
+    route(2, 5);
+    CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+    delivery.drain();
+    (void)delivery.grow_cache();
+    route(9, 5);
+    CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+    delivery.drain();
+
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+
+    unsigned long long bad = 0, count = 0;
+    failures.copy_to_host(&bad, sizeof(bad));
+    visited.copy_to_host(&count, sizeof(count));
+    const bool ok = !bad && !echo.bad && echo.calls != 0 &&
+                    decode_delta.fxs_swaps > 0 && decode_delta.fxs_d2h_bytes > 0 &&
+                    decode_delta.file_miss_count == 0;
+    std::printf("fxs exclusive bad=%llu echo_bad=%llu swaps=%llu d2h_bytes=%llu "
+                "decode_file_misses=%llu decode_ram_misses=%llu %s\n",
+                bad, (unsigned long long)echo.bad, (unsigned long long)decode_delta.fxs_swaps,
+                (unsigned long long)decode_delta.fxs_d2h_bytes,
+                (unsigned long long)decode_delta.file_miss_count,
+                (unsigned long long)decode_delta.ram_miss_count, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1665,6 +1852,7 @@ int main(int argc, char** argv) {
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
             failures += rans_delivery(device, path);
+            failures += fxs_exclusive(device, path);
             failures += tier_policy(device);
             failures += slot_pools(device);
             failures += alignment(device);

@@ -21,6 +21,7 @@ struct Options {
     std::optional<std::uint64_t> expert_cache_bytes;
     std::uint64_t rans_vram_bytes{}; // ExpertDeliveryOptions::rans_vram_bytes
     bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
+    bool expert_fxs{};  // ExpertDeliveryOptions::fxs (zero-lock exclusive VRAM<->host swap)
     bool adaptive_cache{}; // lend unused KV backing to the expert cache
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the

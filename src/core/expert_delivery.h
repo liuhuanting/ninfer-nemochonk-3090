@@ -112,6 +112,27 @@ struct ExpertCpuOptions {
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
 };
 
+// Fixed-size pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
+// Each slot holds all blobs of one complete expert packed at 256-byte alignment (blob 0 at +0,
+// blob 1 at +align256(blob0_bytes)). Two size classes avoid wasting RAM on high-entropy outliers
+// while keeping O(1) zero-fragmentation allocation during decode swaps.
+struct FxsHostSlot {
+    std::byte* host          = nullptr;
+    const void* device_alias = nullptr;
+    std::uintptr_t region    = 0;
+    std::uint32_t capacity   = 0;
+    std::uint8_t size_class  = 0; // 0 = normal, 1 = large
+    std::int32_t layer       = -1;
+    std::int32_t expert      = -1;
+};
+
+struct FxsHostPool {
+    std::uint32_t normal_bytes = 0;
+    std::uint32_t large_bytes  = 0;
+    std::vector<FxsHostSlot> slots;
+    std::vector<std::int32_t> free_slots[2];
+};
+
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
     // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
@@ -125,6 +146,13 @@ struct ExpertDeliveryOptions {
     // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
     // left it to this cache) keeps the slot: the tier never takes it as a victim.
     bool lock_primed = false;
+    // FXS exclusive VRAM<->Host-RAM swap with zero-lock SLRU residency across persistent + lent
+    // VRAM slots. Requires `fxs_host` (carved from the pinned host blocks) and `!lock_primed`.
+    bool fxs = false;
+    // Encode SSD->VRAM admissions on-the-fly into PAL1-2level so VRAM and Host RAM share one
+    // uniform compressed wire format and compact VRAM slot stride.
+    bool fxs_pal1_vram = false;
+    FxsHostPool* fxs_host = nullptr;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
@@ -188,6 +216,7 @@ struct ExpertDeliveryStats {
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
     std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
+    std::uint64_t fxs_swaps = 0, fxs_d2h_bytes = 0;
     float tier_cost_ratio = 1;
     double service_seconds = 0;
 };
@@ -212,6 +241,8 @@ struct ExpertDeliveryStats {
     now.ram_miss_count -= start.ram_miss_count;
     now.file_miss_count -= start.file_miss_count;
     now.miss_read_bytes -= start.miss_read_bytes;
+    now.fxs_swaps -= start.fxs_swaps;
+    now.fxs_d2h_bytes -= start.fxs_d2h_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
     now.ahead_asked -= start.ahead_asked;
@@ -246,6 +277,8 @@ struct ExpertDeliveryStats {
     a.ram_miss_count += b.ram_miss_count;
     a.file_miss_count += b.file_miss_count;
     a.miss_read_bytes += b.miss_read_bytes;
+    a.fxs_swaps += b.fxs_swaps;
+    a.fxs_d2h_bytes += b.fxs_d2h_bytes;
     if (b.requests) a.tier_cost_ratio = b.tier_cost_ratio;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;

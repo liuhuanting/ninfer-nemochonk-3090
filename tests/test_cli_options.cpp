@@ -375,13 +375,14 @@ int run_tests() {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
             "--expert-cpu-threads", "8", "--expert-cache-adaptive", "--expert-direct-io",
-            "--expert-pal1", "--expert-pal2", "--expert-rans", "--expert-rans-cache", "/tmp/rans-cache",
+            "--expert-fxs", "--expert-pal1", "--expert-pal2", "--expert-rans", "--expert-rans-cache", "/tmp/rans-cache",
             "--expert-nmr2-cache", "/tmp/nmr2-cache",
             "--route-trace", "trace.bin",
             "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json"});
         failures += check(hybrid.hybrid_experts.dma_share == std::stof(share) &&
             hybrid.hybrid_experts.route_trace == "trace.bin" &&
             hybrid.hybrid_experts.expert_direct_io &&
+            hybrid.hybrid_experts.expert_fxs &&
             hybrid.hybrid_experts.expert_pal1 &&
             hybrid.hybrid_experts.expert_pal2 &&
             hybrid.hybrid_experts.expert_rans &&

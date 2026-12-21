@@ -652,6 +652,12 @@ struct Executor::Impl {
             transport.tier.cost_aware = true;
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
+            if (options.expert_fxs && model.fxs_host && ranges.empty()) {
+                transport.fxs           = true;
+                transport.fxs_pal1_vram = model.expert_pal1;
+                transport.fxs_host      = model.fxs_host.get();
+                transport.lock_primed   = false;
+            }
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             if (growing) { transport.keep_free_bytes += kKvHeadroom; }

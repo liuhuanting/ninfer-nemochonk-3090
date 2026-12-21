@@ -57,6 +57,8 @@ struct Model {
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
     std::vector<ExpertBanks> banks;
+    std::unique_ptr<FxsHostPool> fxs_host;
+    bool expert_pal1 = false;
     // The --dense-bits matrices' device buffers (codes, then their scales).
     std::vector<DeviceBuffer> dense_storage;
     int recurrent = 0, attention = 0, routed = 0;
@@ -119,6 +121,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             const StartupObserver* observer,
                             bool expert_pal2 = false,
                             const std::filesystem::path& nmr2_cache = {},
-                            bool expert_pal1 = false);
+                            bool expert_pal1 = false,
+                            bool expert_fxs = false);
 
 } // namespace ninfer::models::mistral5

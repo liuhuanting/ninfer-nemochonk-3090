@@ -518,6 +518,9 @@ struct HybridExpertOptions {
     // host memory because the device cache would hold them keep their cache slot for good, so no
     // later miss evicts one and reads it back from the artifact's files.
     bool lock_cache = false;
+    // Host experts, Mistral 5 Nano: zero-lock full-duplex exclusive VRAM<->Host-RAM expert swap
+    // (FXS) with SLRU residency across persistent + lent VRAM slots and pinned host swap slots.
+    bool expert_fxs = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's

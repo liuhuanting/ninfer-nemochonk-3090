@@ -102,6 +102,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 adaptive cache requires host or disk experts "
                                     "and an automatic cache size");
     }
+    if (hybrid.expert_fxs && hybrid.lock_cache) {
+        throw std::invalid_argument("Mistral 5: --expert-fxs and --expert-lock are mutually exclusive");
+    }
+    if (hybrid.expert_fxs && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("Mistral 5: --expert-fxs requires --expert-residency host");
+    }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
          !hybrid.routing_profile.empty())) {
@@ -135,7 +141,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                       options.embedding_residency == EmbeddingResidency::Host,
                       lookup_tokens, hybrid.expert_rans, hybrid.rans_cache, device,
                       &options.startup_observer, hybrid.expert_pal2, hybrid.nmr2_cache,
-                      hybrid.expert_pal1);
+                      hybrid.expert_pal1, hybrid.expert_fxs);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {
@@ -187,6 +193,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.holds       = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_lock        = hybrid.lock_cache;
+    run.expert_fxs         = hybrid.expert_fxs;
     run.adaptive_cache     = hybrid.adaptive_cache;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
