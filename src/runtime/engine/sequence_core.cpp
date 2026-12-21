@@ -948,6 +948,21 @@ struct SequenceCore<Instance>::Impl {
             store_image(s, slot.anchor, &slot.snapshot, slot.anchor_path);
         }
         if (slot.fed != slot.anchor && !slot.disposable) {
+            // When this retire()'s own turn-closure anchor and endpoint cannot both fit in the
+            // host cache, skip the endpoint write so it does not immediately evict the reusable
+            // turn-closure just written above (which clients survive even across template-stripped
+            // thinking tokens).
+            if (anchored && slot.anchor_path == PrefixReusePath::PrivateTurnClosure &&
+                store.enabled() && store.index(slot.anchor, {}).has_value()) {
+                constexpr std::uint64_t kPage = std::remove_cvref_t<decltype(store)>::kPageBytes;
+                const auto rounded            = [&](std::size_t n) {
+                    const std::uint64_t b = instance.executor->image_bytes(static_cast<std::uint32_t>(n));
+                    return ((b + kPage - 1) / kPage) * kPage;
+                };
+                if (rounded(slot.anchor.size()) + rounded(slot.fed.size()) > store.host_budget()) {
+                    return;
+                }
+            }
             store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint);
         }
     }
