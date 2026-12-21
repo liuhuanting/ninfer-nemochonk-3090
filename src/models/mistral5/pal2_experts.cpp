@@ -74,17 +74,48 @@ void pal2_compact_experts(const artifact::Reader& reader,
                           std::vector<ExpertBanks>& banks,
                           const std::vector<std::filesystem::path>& files,
                           const std::filesystem::path& routing_profile,
-                          std::optional<std::uint64_t> assumed_cache) {
+                          std::optional<std::uint64_t> assumed_cache,
+                          bool use_pal1) {
+    const char* label = use_pal1 ? "PAL1-2level" : "PAL2-bitmap";
     const auto refs = collect(banks);
     if (!refs) {
-        std::fprintf(stderr, "Mistral 5: PAL2-bitmap skipped (expert shape is not codable)\n");
+        std::fprintf(stderr, "Mistral 5: %s skipped (expert shape is not codable)\n", label);
         return;
     }
     const std::uint32_t raw_bytes = refs->raw_bytes;
     if ((raw_bytes % kMxfp4Pal2ArenaAlign) != 0) {
-        std::fprintf(stderr, "Mistral 5: PAL2-bitmap skipped (raw blob not 256 B aligned)\n");
+        std::fprintf(stderr, "Mistral 5: %s skipped (raw blob not 256 B aligned)\n", label);
         return;
     }
+    const auto encode_blob = [&](const std::uint8_t* src, std::uint8_t* dst,
+                                 bool& keep_raw, std::size_t& raw_fb,
+                                 std::size_t& inv_fb) -> std::uint32_t {
+        const std::uint32_t encoded =
+            use_pal1 ? mxfp4_pal1_encode(src, raw_bytes, dst)
+                     : mxfp4_pal2_encode(src, raw_bytes, dst);
+        keep_raw = false;
+        if (encoded == 0) {
+            ++inv_fb;
+            keep_raw = true;
+            return 0;
+        }
+        if (use_pal1) {
+            const auto hdr = mxfp4_pal1_header_fast(dst, encoded, raw_bytes);
+            if (!hdr || (hdr->flags & kMxfp4Pal1FlagRaw) != 0 || encoded >= raw_bytes) {
+                ++raw_fb;
+                keep_raw = true;
+                return 0;
+            }
+        } else {
+            const auto hdr = mxfp4_pal2_header_fast(dst, encoded, raw_bytes);
+            if (!hdr || (hdr->flags & kMxfp4Pal2FlagRaw) != 0 || encoded >= raw_bytes) {
+                ++raw_fb;
+                keep_raw = true;
+                return 0;
+            }
+        }
+        return encoded;
+    };
 
     struct Region {
         std::uintptr_t key;
@@ -117,7 +148,9 @@ void pal2_compact_experts(const artifact::Reader& reader,
         }
     }
 
-    std::vector<std::uint8_t> wire(mxfp4_pal2_max_bytes(raw_bytes)), raw_tmp(raw_bytes);
+    std::vector<std::uint8_t> wire(std::max(mxfp4_pal2_max_bytes(raw_bytes),
+                                            mxfp4_pal1_max_bytes(raw_bytes))),
+        raw_tmp(raw_bytes);
     std::vector<Mxfp4Pal2DirEntry> directory;
     directory.reserve(refs->blobs.size());
     std::uint64_t stored_total = 0, raw_total = 0;
@@ -135,20 +168,10 @@ void pal2_compact_experts(const artifact::Reader& reader,
         std::byte* cursor = region.first;
         for (ExpertBlob* blob : region.pinned) {
             const auto* src = static_cast<const std::uint8_t*>(blob->pinned);
-            const std::uint32_t encoded =
-                mxfp4_pal2_encode(src, raw_bytes, wire.data());
             raw_total += raw_bytes;
             bool keep_raw = false;
-            if (encoded == 0) {
-                ++invalid_fallback;
-                keep_raw = true;
-            } else {
-                const auto hdr = mxfp4_pal2_header_fast(wire.data(), encoded, raw_bytes);
-                if (!hdr || (hdr->flags & kMxfp4Pal2FlagRaw) != 0 || encoded >= raw_bytes) {
-                    ++raw_fallback;
-                    keep_raw = true;
-                }
-            }
+            const std::uint32_t encoded =
+                encode_blob(src, wire.data(), keep_raw, raw_fallback, invalid_fallback);
             if (keep_raw) {
                 if (cursor != reinterpret_cast<std::byte*>(const_cast<std::uint8_t*>(src))) {
                     std::memmove(cursor, src, raw_bytes);
@@ -219,24 +242,16 @@ void pal2_compact_experts(const artifact::Reader& reader,
         for (std::size_t b = 0; b < 2; ++b) {
             if (blobs[b].stored_bytes != 0) { pair_ok = false; break; }
             read_raw(blobs[b], fds, raw_tmp.data());
+            bool keep_raw = false;
             const std::uint32_t encoded =
-                mxfp4_pal2_encode(raw_tmp.data(), raw_bytes, wire.data());
-            if (encoded == 0) {
-                ++invalid_fallback;
+                encode_blob(raw_tmp.data(), wire.data(), keep_raw, raw_fallback, invalid_fallback);
+            if (keep_raw) {
                 raw_use[b] = true;
                 need[b]    = raw_bytes;
                 pair_wire[b].assign(raw_tmp.begin(), raw_tmp.end());
             } else {
-                const auto hdr = mxfp4_pal2_header_fast(wire.data(), encoded, raw_bytes);
-                if (!hdr || (hdr->flags & kMxfp4Pal2FlagRaw) != 0 || encoded >= raw_bytes) {
-                    ++raw_fallback;
-                    raw_use[b] = true;
-                    need[b]    = raw_bytes;
-                    pair_wire[b].assign(raw_tmp.begin(), raw_tmp.end());
-                } else {
-                    need[b] = encoded;
-                    pair_wire[b].assign(wire.begin(), wire.begin() + encoded);
-                }
+                need[b] = encoded;
+                pair_wire[b].assign(wire.begin(), wire.begin() + encoded);
             }
         }
         if (!pair_ok) { continue; }
@@ -326,10 +341,10 @@ void pal2_compact_experts(const artifact::Reader& reader,
         }
     }
     std::fprintf(stderr,
-                 "Mistral 5: PAL2-bitmap host arena %zu/%zu complete pinned experts (+%zu filled), "
+                 "Mistral 5: %s host arena %zu/%zu complete pinned experts (+%zu filled), "
                  "%.1f/%.1f MiB (R=%.6f), raw-scale fallback %zu (invalid %zu), "
                  "%zu experts still SSD-only (512 MiB headroom held)\n",
-                 complete, total_experts, filled_experts,
+                 label, complete, total_experts, filled_experts,
                  double(stored_total) / 1048576.0, double(raw_total) / 1048576.0, ratio,
                  raw_fallback, invalid_fallback, ssd_only);
 }

@@ -530,6 +530,7 @@ struct HybridExpertOptions {
     // Mistral 5 host experts: keep pinned experts NMR1-compressed (lossless scale-
     // conditioned MXFP4 rANS) in a variable-size host arena and decode them on the GPU
     // into the raw slots, so more experts stay off the NVMe in the same host budget.
+    bool expert_pal1 = false;
     bool expert_pal2 = false;
     bool expert_rans = false;
     // A directory holding one read-only compressed sidecar a artifact (keyed by artifact

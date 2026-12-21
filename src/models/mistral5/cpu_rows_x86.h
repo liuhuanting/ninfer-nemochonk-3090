@@ -19,18 +19,61 @@ inline float block_scale(std::uint8_t exponent) {
 
 struct Pal2View {
     Mxfp4Pal2Header header{};
+    Mxfp4Pal1Header pal1_header{};
+    bool is_pal1         = false;
     std::uint32_t blocks = 0;
     bool raw_scales      = false;
     const std::uint8_t* indices = nullptr;
     const std::uint8_t* bitmap  = nullptr;
+    const std::uint8_t* b0      = nullptr;
+    const std::uint8_t* b1      = nullptr;
     const std::uint8_t* escapes = nullptr;
     const std::uint8_t* raw_sc  = nullptr;
     const std::uint8_t* nibbles = nullptr;
     std::uint32_t esc_pos       = 0;
+    std::uint32_t r1_pos        = 0;
+    std::uint32_t r2_pos        = 0;
 
     static Pal2View open(const CpuRowsCall& call) {
         Pal2View v;
-        if (call.pal2_bytes < sizeof(Mxfp4Pal2Header) || (call.k % 256) != 0) {
+        if (call.pal2_bytes < 4 || (call.k % 256) != 0) {
+            throw std::runtime_error("PAL: invalid blob size or row width");
+        }
+        std::uint32_t magic = 0;
+        std::memcpy(&magic, call.weights, 4);
+        const std::uint32_t k_steps = std::uint32_t(call.k / 32);
+        const std::uint32_t start   = std::uint32_t(call.begin) * k_steps;
+        if (magic == kMxfp4Pal1Magic) {
+            if (call.pal2_bytes < sizeof(Mxfp4Pal1Header)) {
+                throw std::runtime_error("PAL1: invalid blob size");
+            }
+            v.is_pal1 = true;
+            std::memcpy(&v.pal1_header, call.weights, sizeof(v.pal1_header));
+            v.blocks = mxfp4_pal1_blocks_from_stored(v.pal1_header, call.pal2_bytes);
+            if (v.blocks == 0) { throw std::runtime_error("PAL1: corrupt header"); }
+            if (std::uint32_t(call.end) * k_steps > v.blocks) {
+                throw std::runtime_error("PAL1: row range outside blob");
+            }
+            v.header.palette[0] = v.pal1_header.palette[0];
+            v.header.palette[1] = v.pal1_header.palette[1];
+            v.raw_scales        = (v.pal1_header.flags & kMxfp4Pal1FlagRaw) != 0;
+            v.nibbles           = call.weights +
+                        mxfp4_pal1_nibble_offset(v.blocks, v.pal1_header.b1_bits,
+                                                 v.pal1_header.esc_count, v.pal1_header.flags);
+            if (v.raw_scales) {
+                v.raw_sc = call.weights + kMxfp4Pal1HeaderBytes;
+            } else {
+                v.b0      = call.weights + mxfp4_pal1_b0_offset(v.blocks);
+                v.b1      = call.weights + mxfp4_pal1_b1_offset(v.blocks);
+                v.escapes = call.weights + mxfp4_pal1_escape_offset(v.blocks, v.pal1_header.b1_bits);
+                mxfp4_pal1_prefix_ranks(call.weights, v.pal1_header, start, v.r1_pos, v.r2_pos);
+                if (v.r1_pos > v.pal1_header.b1_bits || v.r2_pos > v.pal1_header.esc_count) {
+                    throw std::runtime_error("PAL1: rank overflow");
+                }
+            }
+            return v;
+        }
+        if (call.pal2_bytes < sizeof(Mxfp4Pal2Header)) {
             throw std::runtime_error("PAL2: invalid blob size or row width");
         }
         std::memcpy(&v.header, call.weights, sizeof(v.header));
@@ -45,8 +88,6 @@ struct Pal2View {
             v.indices = call.weights + mxfp4_pal2_index_offset();
             v.bitmap  = call.weights + mxfp4_pal2_bitmap_offset(v.blocks);
             v.escapes = call.weights + mxfp4_pal2_escape_offset(v.blocks);
-            const std::uint32_t k_steps = std::uint32_t(call.k / 32);
-            const std::uint32_t start   = std::uint32_t(call.begin) * k_steps;
             if (std::uint32_t(call.end) * k_steps > v.blocks) {
                 throw std::runtime_error("PAL2: row range outside blob");
             }
@@ -62,6 +103,31 @@ struct Pal2View {
                         __m128i idx_mul, __m128i two_bits, std::uint8_t out[8]) {
         if (raw_scales) {
             std::memcpy(out, raw_sc + block_base, 8);
+            return;
+        }
+        if (is_pal1) {
+            const std::uint8_t p0     = pal1_header.palette[0];
+            const std::uint8_t p1     = pal1_header.palette[1];
+            const std::uint64_t fill0 = std::uint64_t(p0) * 0x0101010101010101ULL;
+            std::memcpy(out, &fill0, 8);
+            unsigned bm8 = b0[block_base >> 3];
+            while (bm8) {
+                const int bit = __builtin_ctz(bm8);
+                bm8 &= bm8 - 1u;
+                if (r1_pos >= pal1_header.b1_bits) {
+                    throw std::runtime_error("PAL1: b1 rank overrun");
+                }
+                const bool is_esc = ((b1[r1_pos >> 3] >> (r1_pos & 7u)) & 1u) != 0u;
+                ++r1_pos;
+                if (is_esc) {
+                    if (r2_pos >= pal1_header.esc_count) {
+                        throw std::runtime_error("PAL1: escape count overrun");
+                    }
+                    out[bit] = escapes[r2_pos++];
+                } else {
+                    out[bit] = p1;
+                }
+            }
             return;
         }
         std::uint16_t idx16 = 0;

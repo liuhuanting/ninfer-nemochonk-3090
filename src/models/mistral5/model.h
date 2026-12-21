@@ -113,6 +113,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             DeviceContext& device,
                             const StartupObserver* observer,
                             bool expert_pal2 = false,
-                            const std::filesystem::path& nmr2_cache = {});
+                            const std::filesystem::path& nmr2_cache = {},
+                            bool expert_pal1 = false);
 
 } // namespace ninfer::models::mistral5

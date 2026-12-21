@@ -210,7 +210,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             bool expert_rans, const std::filesystem::path& rans_cache,
                             DeviceContext& device, const StartupObserver* observer,
                             bool expert_pal2,
-                            const std::filesystem::path& nmr2_cache) {
+                            const std::filesystem::path& nmr2_cache,
+                            bool expert_pal1) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -546,7 +547,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         constexpr std::uint64_t kHostHeadroom = 512ULL << 20;
         *host_bytes = *host_bytes > kHostHeadroom ? *host_bytes - kHostHeadroom : 0;
         std::fprintf(stderr, "Mistral 5: %shost budget %llu MiB (512 MiB headroom held)\n",
-                     expert_pal2 ? "PAL2 " : (expert_rans ? "NMR1 " : ""),
+                     expert_pal1 ? "PAL1 " : (expert_pal2 ? "PAL2 " : (expert_rans ? "NMR1 " : "")),
                      static_cast<unsigned long long>(*host_bytes >> 20));
     }
     if (placement == ExpertResidency::Host) {
@@ -633,9 +634,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
-    if (expert_pal2 && placement == ExpertResidency::Host && !out.banks.empty()) {
+    if ((expert_pal1 || expert_pal2) && placement == ExpertResidency::Host && !out.banks.empty()) {
         pal2_compact_experts(reader, out.backing, out.banks, out.files, routing_profile,
-                             pinning_assumed);
+                             pinning_assumed, expert_pal1);
     }
     if (expert_rans && placement == ExpertResidency::Host && !out.banks.empty()) {
         rans_compress_experts(reader, out.backing, out.banks, out.files, routing_profile,

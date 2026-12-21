@@ -178,6 +178,165 @@ void test_codec_and_invariants() {
     std::printf("codec & invariants PASS\n");
 }
 
+std::vector<std::uint8_t> encode_checked_pal1(const std::vector<std::uint8_t>& raw, const char* label,
+                                              bool force_raw_scales = false) {
+    std::vector<std::uint8_t> wire(mxfp4_pal1_max_bytes(kRawBytes) + 64, 0);
+    const std::uint32_t stored =
+        mxfp4_pal1_encode(raw.data(), kRawBytes, wire.data(), force_raw_scales);
+    expect(stored != 0, label);
+    const auto hdr = mxfp4_pal1_header(wire.data(), stored, kRawBytes);
+    expect(hdr.has_value(), label);
+    if (hdr) {
+        expect(hdr->magic == kMxfp4Pal1Magic, "PAL1 magic == 0x31544C50");
+        expect(mxfp4_pal1_blocks_from_stored(*hdr, stored) == kBlocks, "PAL1 blocks recovered");
+        const std::uint32_t nib_off =
+            mxfp4_pal1_nibble_offset(kBlocks, hdr->b1_bits, hdr->esc_count, hdr->flags);
+        expect((nib_off % 16u) == 0u, "PAL1 nibbles 16B aligned");
+    }
+    std::vector<std::uint8_t> back(kRawBytes);
+    expect(mxfp4_pal1_decode(wire.data(), stored, back.data(), kRawBytes), "PAL1 decode ok");
+    expect(std::memcmp(back.data(), raw.data(), kRawBytes) == 0, "PAL1 roundtrip memcmp == 0");
+    wire.resize(stored);
+    return wire;
+}
+
+void test_pal1_codec_and_invariants() {
+    auto b0 = make_blob(101, 0);
+    auto w0 = encode_checked_pal1(b0, "PAL1 4-scale");
+    Mxfp4Pal1Header h0{};
+    std::memcpy(&h0, w0.data(), sizeof(h0));
+    expect((h0.flags & kMxfp4Pal1FlagRaw) == 0 && h0.blocks == kBlocks, "PAL1 normal header");
+
+    // Only 2 scales -> esc_count == 0
+    std::vector<std::uint8_t> b2sc(kRawBytes);
+    Rng rng{999};
+    for (std::uint32_t b = 0; b < kBlocks; ++b) {
+        std::uint8_t* p = b2sc.data() + std::size_t(b) * kMxfp4Pal2BlockBytes;
+        p[0] = (b % 5 == 0) ? 121 : 120;
+        for (int j = 1; j <= 16; ++j) { p[j] = std::uint8_t(rng.next() & 0xFFu); }
+    }
+    auto w2sc = encode_checked_pal1(b2sc, "PAL1 2-scale 0-esc");
+    Mxfp4Pal1Header h2sc{};
+    std::memcpy(&h2sc, w2sc.data(), sizeof(h2sc));
+    expect(h2sc.esc_count == 0 && h2sc.b1_bits == (kBlocks + 4) / 5, "PAL1 2-scale counts");
+    expect(w2sc.size() < 1600000u, "PAL1 2-scale compact size");
+
+    // 1 scale -> b1_bits == 0, esc_count == 0
+    auto bz0 = make_blob(104, 3);
+    auto bz1 = make_blob(105, 4);
+    auto bzm = make_blob(106, 5);
+    auto wz0 = encode_checked_pal1(bz0, "PAL1 all +0.0");
+    auto wz1 = encode_checked_pal1(bz1, "PAL1 all -0.0");
+    auto wzm = encode_checked_pal1(bzm, "PAL1 mixed +0.0/-0.0");
+    Mxfp4Pal1Header hz0{};
+    std::memcpy(&hz0, wz0.data(), sizeof(hz0));
+    expect(hz0.b1_bits == 0 && hz0.esc_count == 0, "PAL1 1-scale zero b1/esc");
+    expect(std::memcmp(wz0.data() + mxfp4_pal1_nibble_offset(kBlocks, 0, 0, 0),
+                       bz0.data() + 1, 16) == 0, "PAL1 +0.0 nibbles verbatim");
+    expect(std::memcmp(wz1.data() + mxfp4_pal1_nibble_offset(kBlocks, 0, 0, 0),
+                       bz1.data() + 1, 16) == 0, "PAL1 -0.0 nibbles verbatim");
+    (void)wzm;
+
+    // 20,001 escapes
+    auto b1 = make_blob(102, 1, 20001);
+    auto w1 = encode_checked_pal1(b1, "PAL1 20001 escapes");
+    Mxfp4Pal1Header h1{};
+    std::memcpy(&h1, w1.data(), sizeof(h1));
+    expect((h1.flags & kMxfp4Pal1FlagRaw) == 0, "PAL1 20K esc normal mode");
+
+    // High-entropy raw-scale fallback (natural + forced)
+    auto b2 = make_blob(103, 2);
+    auto w2 = encode_checked_pal1(b2, "PAL1 raw-scale fallback");
+    Mxfp4Pal1Header h2{};
+    std::memcpy(&h2, w2.data(), sizeof(h2));
+    expect((h2.flags & kMxfp4Pal1FlagRaw) != 0 && h2.b1_bits == 0 && h2.esc_count == 0,
+           "PAL1 raw fallback header");
+    (void)encode_checked_pal1(b2sc, "PAL1 forced raw", true);
+
+    // Corruption refusals
+    std::vector<std::uint8_t> back(kRawBytes);
+    {
+        auto bad = w1;
+        bad[0] ^= 1;
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 bad magic refused");
+    }
+    {
+        auto bad = w1;
+        std::uint32_t bad_blk = kBlocks - 8;
+        std::memcpy(bad.data() + 4, &bad_blk, 4);
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 blocks mismatch refused");
+    }
+    {
+        auto bad = w1;
+        std::uint32_t too_big = kBlocks + 1;
+        std::memcpy(bad.data() + 8, &too_big, 4);
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 b1_bits > blocks refused");
+    }
+    {
+        auto bad = w1;
+        std::uint32_t too_big = h1.b1_bits + 1;
+        std::memcpy(bad.data() + 12, &too_big, 4);
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 esc_count > b1_bits refused");
+    }
+    {
+        auto bad = w1;
+        bad[mxfp4_pal1_b0_offset(kBlocks)] ^= 0x80u;
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 B0 popcount mismatch refused");
+    }
+    {
+        auto bad = w1;
+        bad[mxfp4_pal1_b1_offset(kBlocks)] ^= 0x01u;
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 B1 popcount mismatch refused");
+    }
+    {
+        auto bad = w1;
+        std::uint32_t bad_pref = 1;
+        std::memcpy(bad.data() + mxfp4_pal1_prefix_offset(), &bad_pref, 4);
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 corrupt prefix[0].r1_base refused");
+    }
+    {
+        auto bad = w1;
+        bad[mxfp4_pal1_prefix_offset() + 12] ^= 1u;
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 corrupt prefix[1].r2_base refused");
+    }
+    {
+        auto bad = w1;
+        bad[18] |= 2u; // unknown flag bit
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 unknown flag refused");
+    }
+    {
+        auto bad = w1;
+        bad[19] = 1u; // nonzero reserved byte
+        expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+               "PAL1 reserved byte refused");
+    }
+    {
+        // Nonzero padding byte between esc and 16B-aligned nibbles (find a blob with pad > 0)
+        auto bp = make_blob(107, 1, 5);
+        auto wp = encode_checked_pal1(bp, "PAL1 pad check");
+        Mxfp4Pal1Header hp{};
+        std::memcpy(&hp, wp.data(), sizeof(hp));
+        const std::uint32_t esc_end = mxfp4_pal1_escape_offset(kBlocks, hp.b1_bits) + hp.esc_count;
+        const std::uint32_t nib_off = mxfp4_pal1_nibble_offset(kBlocks, hp.b1_bits, hp.esc_count, hp.flags);
+        if (nib_off > esc_end) {
+            auto bad = wp;
+            bad[esc_end] = 0xAAu;
+            expect(!mxfp4_pal1_decode(bad.data(), std::uint32_t(bad.size()), back.data(), kRawBytes),
+                   "PAL1 nonzero pad byte refused");
+        }
+    }
+    std::printf("PAL1-2level codec & invariants PASS\n");
+}
+
 void test_cpu_parity(const std::vector<std::uint8_t>& raw, const std::vector<std::uint8_t>& pal2,
                      const char* label) {
     Rng rng{12345};
@@ -405,6 +564,7 @@ int test_gpu_parity(const std::vector<std::pair<std::vector<std::uint8_t>, std::
 
 int main() {
     test_codec_and_invariants();
+    test_pal1_codec_and_invariants();
     auto reals = load_real_blobs();
     std::vector<std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>> cases;
     cases.emplace_back(make_blob(11, 0), encode_checked(make_blob(11, 0), "0 esc"));
@@ -419,17 +579,44 @@ int main() {
         cases.emplace_back(r, encode_checked(r, "real"));
     }
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        test_cpu_parity(cases[i].first, cases[i].second, i < 8 ? "synth" : "real");
+        test_cpu_parity(cases[i].first, cases[i].second, i < 8 ? "pal2-synth" : "pal2-real");
+    }
+
+    // PAL1-2level CPU + GPU parity cases (incl. real blobs & mixed PAL1/PAL2/raw).
+    std::vector<std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>> pal1_cases;
+    pal1_cases.emplace_back(make_blob(21, 0), encode_checked_pal1(make_blob(21, 0), "PAL1 0 esc"));
+    pal1_cases.emplace_back(make_blob(22, 1, 1), encode_checked_pal1(make_blob(22, 1, 1), "PAL1 1 esc"));
+    pal1_cases.emplace_back(make_blob(23, 1, 7), encode_checked_pal1(make_blob(23, 1, 7), "PAL1 7 esc"));
+    pal1_cases.emplace_back(make_blob(24, 1, 513), encode_checked_pal1(make_blob(24, 1, 513), "PAL1 513 esc"));
+    pal1_cases.emplace_back(make_blob(25, 1, 20001), encode_checked_pal1(make_blob(25, 1, 20001), "PAL1 20K esc"));
+    pal1_cases.emplace_back(make_blob(26, 2), encode_checked_pal1(make_blob(26, 2), "PAL1 raw fallback"));
+    pal1_cases.emplace_back(make_blob(27, 5), encode_checked_pal1(make_blob(27, 5), "PAL1 signed zeros"));
+    pal1_cases.emplace_back(make_blob(28, 3), encode_checked_pal1(make_blob(28, 3), "PAL1 forced raw", true));
+    for (const auto& r : reals) {
+        pal1_cases.emplace_back(r, encode_checked_pal1(r, "PAL1 real"));
+    }
+    for (std::size_t i = 0; i < pal1_cases.size(); ++i) {
+        test_cpu_parity(pal1_cases[i].first, pal1_cases[i].second, i < 8 ? "pal1-synth" : "pal1-real");
     }
     if (!reals.empty()) {
         // Ensure real blobs occupy GPU mixed-test slots too.
         for (std::size_t i = 0; i < std::min<std::size_t>(reals.size(), 8); ++i) {
-            if (i != 5 && i != 7) { cases[i] = cases[8 + i]; }
+            if (i != 5 && i != 7) {
+                cases[i]      = cases[8 + i];
+                pal1_cases[i] = pal1_cases[8 + i];
+            }
         }
     }
-    const int gpu_rc = test_gpu_parity(cases);
+    const int gpu_rc1 = test_gpu_parity(cases);
+    const int gpu_rc2 = test_gpu_parity(pal1_cases);
+    // Mixed PAL1 + PAL2 + raw in the same table
+    std::vector<std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>> hybrid_cases;
+    for (std::size_t i = 0; i < 8; ++i) {
+        hybrid_cases.push_back((i & 1) ? cases[i] : pal1_cases[i]);
+    }
+    const int gpu_rc3 = test_gpu_parity(hybrid_cases);
     if (failures != 0) { return 1; }
-    if (gpu_rc == 77) { return 77; }
-    std::printf("ninfer_pal2_test ALL PASS\n");
+    if (gpu_rc1 == 77 || gpu_rc2 == 77 || gpu_rc3 == 77) { return 77; }
+    std::printf("ninfer_pal2_test (PAL2 + PAL1-2level) ALL PASS\n");
     return 0;
 }
