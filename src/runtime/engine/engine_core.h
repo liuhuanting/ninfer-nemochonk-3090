@@ -21,6 +21,7 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "text/structured_output.h"
@@ -2089,12 +2090,17 @@ private:
                         throw runtime::NumericalFault(
                             "the model produced non-finite logits during a context transaction");
                     }
+                    const auto& begin = request->admitted_begin;
+                    const auto context = begin ? numerical_prompt_context(
+                                                     begin->prompt_tokens, begin->reused_prompt_tokens,
+                                                     begin->prefix_reuse_path)
+                                               : std::string("prompt metrics unavailable");
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                        "lane %u request %llu: non-finite logits or a token outside "
-                                       "the vocabulary after %zu generated tokens - ending the "
+                                       "the vocabulary after %zu generated tokens, %s - ending the "
                                        "request",
                                        lane, static_cast<unsigned long long>(request->id),
-                                       request->generated.size());
+                                       request->generated.size(), context.c_str());
                     row_errors[row] = std::make_exception_ptr(RequestError(
                         RequestErrorKind::NumericalFailure,
                         "the model produced non-finite logits while generating"));
@@ -2626,17 +2632,18 @@ private:
                                                   std::uint32_t chunks, std::uint32_t overlap,
                                                   Clock::time_point started) {
         if (request.cancelled.load(std::memory_order_acquire)) { return false; }
-        if (admission_check_pending_.load(std::memory_order_acquire) && !materializing_ &&
-            std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
-                        [](const auto& slot) { return slot == nullptr; })) {
-            return false;
-        }
-        bool waiting = (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
+        bool queued;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_) { return false; }
-            waiting = waiting || !pending_.empty();
+            queued = !pending_.empty();
         }
+        if (scheduler_.yield_prefill_for_admission(
+                queued, admission_check_pending_.load(std::memory_order_acquire),
+                materializing_.has_value(), std::span(slots_).first(max_concurrency_))) {
+            return false;
+        }
+        const bool waiting = queued || (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
         return chunks < kOverlappedChunksPerStage * overlap ||
                (!waiting && Clock::now() - started < kOverlappedStepTime);
     }

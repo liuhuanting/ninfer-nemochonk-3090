@@ -123,7 +123,7 @@ struct FileReadQueue::Impl {
         io_uring_params params{};
         ring = static_cast<int>(::syscall(__NR_io_uring_setup, slots.size(), &params));
         if (ring < 0) {
-            if (errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EOPNOTSUPP) {
+            if (errno == EINVAL || errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EOPNOTSUPP) {
                 return false;
             }
             throw std::runtime_error("file read queue: io_uring_setup: " + std::string(std::strerror(errno)));
@@ -159,6 +159,7 @@ struct FileReadQueue::Impl {
         files.reserve(paths.size());
         for (const auto& path : paths) {
             const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (direct ? O_DIRECT : 0));
+            if (file < 0 && direct && (errno == EINVAL || errno == EOPNOTSUPP)) return false;
             if (file < 0) {
                 throw std::runtime_error("file read queue: cannot open " + path.string() + ": " +
                                          std::strerror(errno));
@@ -177,16 +178,22 @@ struct FileReadQueue::Impl {
         for (std::size_t i = 0; i < group.size(); ++i) {
             const auto& read = group[i];
             auto& slot = slots[i];
-            slot.prefix = direct ? read.offset % kAlignment : 0;
+            // A cold MXFP4 blob starts at 512 modulo 4096. Submit exactly
+            // that range and reuse aligned pinned staging when possible.
+            const bool exact = direct && read.sector_aligned &&
+                               !(read.offset % 512) && !(read.destination.size() % 512);
+            const bool inplace = exact && !(reinterpret_cast<std::uintptr_t>(
+                                                    read.destination.data()) % 512);
+            slot.prefix = direct && !exact ? read.offset % kAlignment : 0;
             slot.offset = read.offset - slot.prefix;
             slot.needed = slot.prefix + read.destination.size();
-            slot.requested = direct ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
-            if (direct && slot.requested > slot.capacity) {
+            slot.requested = direct && !exact ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
+            if (direct && !inplace && slot.requested > slot.capacity) {
                 slot.bounce.reset(static_cast<std::uint8_t*>(
                     ::operator new(slot.requested, std::align_val_t{kAlignment})));
                 slot.capacity = slot.requested;
             }
-            slot.data = direct ? slot.bounce.get() : read.destination.data();
+            slot.data = direct && !inplace ? slot.bounce.get() : read.destination.data();
             slot.have = 0;
             slot.error = 0;
             slot.done = read.destination.empty();
@@ -321,6 +328,10 @@ struct FileReadQueue::Impl {
             }
             for (std::size_t i = 0; i < group.size(); ++i) {
                 const auto& slot = slots[i];
+#if defined(__linux__)
+                if (direct && (slot.error == EINVAL || slot.error == EOPNOTSUPP))
+                    throw DirectReadUnsupported("file read queue: unsupported direct I/O");
+#endif
                 if (slot.error != 0) {
                     throw FileReadError("file read queue: " + paths[group[i].file].string() +
                                         (slot.error == -1 ? " ends early"
@@ -330,7 +341,7 @@ struct FileReadQueue::Impl {
             }
             if (direct) {
                 for (std::size_t i = 0; i < group.size(); ++i) {
-                    if (!group[i].destination.empty()) {
+                    if (!group[i].destination.empty() && group[i].destination.data() != slots[i].data) {
                         std::memcpy(group[i].destination.data(), slots[i].data + slots[i].prefix,
                                     group[i].destination.size());
                     }

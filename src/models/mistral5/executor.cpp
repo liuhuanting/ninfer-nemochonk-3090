@@ -127,12 +127,10 @@ struct FixedWorkspace {
 
 struct Sequence {
     std::uint32_t position{};
-    std::vector<std::int32_t> proposed;
+    std::uint32_t proposed{};
+    std::size_t trail_offset{};
     Caches kv;
     DeviceBuffer recurrence, checkpoint, image;
-    // The recurrent state after each token of the last verification but its final one, or before
-    // it.
-    DeviceBuffer trail;
     // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
     // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
     DeviceBuffer held;
@@ -244,7 +242,31 @@ struct Executor::Impl {
         Mark() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 
         ~Mark() { (void)cudaEventDestroy(event); }
-    } forked, joined;
+    } forked, joined, rows_copied;
+    std::unique_ptr<PinnedHostBuffer> row_stage;
+
+    // The first scratch rows are dead until after embed. The graph consumes the
+    // last group here at the same VA as eager execution. Earlier groups expand
+    // directly to their final residual rows, even across a borrowed span.
+    int stage_rows(Tokens input) {
+        if (!model.rows) return 0;
+        const auto batch = std::min<std::size_t>(EmbeddingRows::batch, options.prefill_chunk);
+        int first = 0;
+        while (!input.empty()) {
+            const auto part = input.first(std::min(input.size(), batch));
+            CUDA_CHECK(ninfer::wait_for_event(rows_copied.event));
+            model.rows->gather(part, static_cast<std::uint16_t*>(row_stage->data()));
+            CUDA_CHECK(cudaMemcpyAsync(scratch.p, row_stage->data(), part.size() * hidden * 2,
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaEventRecord(rows_copied.event, stream));
+            input = input.subspan(part.size());
+            if (input.empty()) break;
+            kernels::embed(nullptr, scratch.p, static_cast<float*>(streams.p) +
+                           std::size_t(first) * 3 * hidden, int(part.size()), stream);
+            first += int(part.size());
+        }
+        return first;
+    }
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
@@ -259,11 +281,9 @@ struct Executor::Impl {
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     bool span_borrow                           = false;
-    // A verification keeps the state after each of its tokens, so that a round that rejects drafts
-    // takes the one after its last kept token. With many sequences it keeps only the state before
-    // the call (`replays`), and the kept tokens run again.
-    std::size_t trail_rows = 0;
-    bool replays           = false;
+    // One verification is live until commit. Its sequences use disjoint ranges, in input
+    // order, for all but their last states (which are already in recurrence).
+    DeviceBuffer verification_trail;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -306,10 +326,11 @@ struct Executor::Impl {
           growing(!m.banks.empty() && !options.expert_cache_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
-        if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
-            constexpr std::size_t kMost = std::size_t(1) << 30;
-            trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
-            replays    = trail_rows < drafts;
+        if (options.trail_rows) {
+            verification_trail = DeviceBuffer(std::size_t(options.trail_rows) * recurrent_bytes());
+            memory.trail_bytes = verification_trail.bytes;
+            memory.kv_bytes += memory.trail_bytes;
+            kv_fixed += memory.trail_bytes;
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
@@ -322,11 +343,10 @@ struct Executor::Impl {
                 s.kv.p     = s.kv.owned.p;
             }
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
-            if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
             if (options.holds) { s.held = DeviceBuffer(s.recurrence.bytes); }
-            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes +
+            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes +
                                s.held.bytes;
-            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes + s.held.bytes +
+            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.held.bytes +
                         (growing ? 0 : s.kv.bytes);
         }
         memory.kv_grows = growing;
@@ -474,6 +494,8 @@ struct Executor::Impl {
                 std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
             reserve_fixed(words, full, baseline);
         }
+        if (m.rows)
+            row_stage = std::make_unique<PinnedHostBuffer>(EmbeddingRows::batch * hidden * 2);
         reserve(tokens, span_tokens * sizeof(int));
         reserve_fixed(streams, span_tokens * span_row,
                       std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
@@ -528,15 +550,20 @@ struct Executor::Impl {
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * selected;
             transport.top_k         = selected;
+            transport.trace         = options.trace;
             // Nano's cache halves its counts every four decode passes where the other families keep
             // 95% of them, so a reply's routes displace a long prompt's sooner (upstream PR #1020).
             transport.tier.decay    = 0.5F;
+            transport.tier.cost_aware = true;
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             if (growing) { transport.keep_free_bytes += kKvHeadroom; }
+            transport.residents =
+                expert_residents(m.storage_stats().device_bytes(0), kv_fixed, memory.workspace_bytes);
             transport.elastic       = growing;
+            transport.rans_vram_bytes = options.rans_vram_bytes;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             transport.staging_bytes = 32ULL << 20;
@@ -563,6 +590,7 @@ struct Executor::Impl {
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
                 peer.elastic               = false; // the caches live on the first device
+                peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
@@ -600,6 +628,12 @@ struct Executor::Impl {
             layer.aliases = bank.delivery.aliases;
             layer.experts.assign(bank.delivery.experts.begin() + first,
                                  bank.delivery.experts.begin() + last);
+            // One executor owns the pin layout for this model's lifetime.
+            if (options.sequences == 1 && options.expert_lock && ranges.empty())
+                for (auto& expert : layer.experts)
+                    for (auto& blob : expert)
+                        if (!blob.stored_bytes)
+                            blob.movable_pin = const_cast<void*>(blob.pinned);
             sources.push_back(std::move(layer));
         }
         return sources;
@@ -676,41 +710,71 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
-    // Map a wide span's fixed-VA tails after its KV rows are backed. The locked profile experts
-    // and the KV already backed must both fit beside the borrow; otherwise ordinary chunks run
-    // from the permanently resident prefix without changing their arithmetic.
-    bool borrow_span(std::uint32_t n) {
-        if (!span_borrow) { return true; }
-        const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
-        const std::size_t word_bytes = words.borrow_bytes(words.bytes);
-        const std::uint64_t borrow = stream_bytes + word_bytes;
-        const auto memory = delivery->memory();
-        const std::uint64_t backed = kv_backed.load(std::memory_order_relaxed);
-        const std::uint64_t available = memory.cache_bytes > memory.locked_bytes
-                                            ? memory.cache_bytes - memory.locked_bytes
-                                            : 0;
-        if (backed > available || borrow > available - backed) {
-            words_active = words.baseline;
-            std::fprintf(stderr,
-                         "Mistral 5: prompt-span borrow refused at %u tokens (KV %llu + "
-                         "borrow %llu > cache %llu - locked %llu); using chunks\n",
-                         n, static_cast<unsigned long long>(backed),
-                         static_cast<unsigned long long>(borrow),
-                         static_cast<unsigned long long>(memory.cache_bytes),
-                         static_cast<unsigned long long>(memory.locked_bytes));
-            return false;
-        }
+    // The largest span of `n` tokens (n itself, or a whole number of chunks below it) whose
+    // fixed-VA borrow fits beside the locked experts now, and whether the decoded-words tail
+    // fits with it; one chunk when no wider span fits. A refused full span still runs in the
+    // widest spans that fit, so a layer's bank fills once a span instead of once a chunk; a
+    // span without the words tail only re-decodes its coded matrices per chunk.
+    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n) {
+        const std::uint32_t chunk = options.prefill_chunk;
+        if (!span_borrow || n <= chunk) { return {n, true}; }
+        const auto memory        = delivery->memory();
         const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
-        const std::uint64_t need = borrow + keep;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const auto fits = [&](std::uint32_t tokens, bool with_words) {
+            const std::uint64_t borrow =
+                streams.borrow_bytes(std::size_t(tokens) * span_row) +
+                (with_words ? words.borrow_bytes(words.bytes) : 0);
+            return prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
+                                           keep);
+        };
+        if (fits(n, true)) { return {n, true}; }
+        if (fits(n, false)) { return {n, false}; }
+        for (std::uint32_t tokens = (n - 1) / chunk * chunk; tokens >= 2 * chunk;
+             tokens -= chunk) {
+            if (fits(tokens, true)) { return {tokens, true}; }
+            if (fits(tokens, false)) { return {tokens, false}; }
+        }
+        return {chunk, false};
+    }
+
+    // Map a wide span's fixed-VA tails after its KV rows are backed. The borrow must fit beside
+    // the locked profile experts (prompt_span_borrow_fits: backed KV already shrank the cache in
+    // back(), so only the borrow itself is charged); otherwise step() runs the widest spans that
+    // fit, or ordinary chunks from the permanently resident prefix, without changing their
+    // arithmetic.
+    bool borrow_span(std::uint32_t n, bool with_words) {
+        if (!span_borrow) { return true; }
+        const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
+        const std::size_t word_bytes = with_words ? words.borrow_bytes(words.bytes) : 0;
+        const std::uint64_t borrow = stream_bytes + word_bytes;
+        const auto memory = delivery->memory();
+        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
+                                     keep)) {
+            words_active = words.baseline;
+            std::fprintf(stderr,
+                         "Mistral 5: prompt-span borrow refused at %u tokens (borrow %llu > "
+                         "cache %llu - locked %llu + free %llu - keep %llu); using smaller spans\n",
+                         n, static_cast<unsigned long long>(borrow),
+                         static_cast<unsigned long long>(memory.cache_bytes),
+                         static_cast<unsigned long long>(memory.locked_bytes),
+                         static_cast<unsigned long long>(free),
+                         static_cast<unsigned long long>(keep));
+            return false;
+        }
+        const std::uint64_t need = borrow + keep;
         while (free < need) {
             const auto freed = delivery->shrink_cache(
                 std::max<std::uint64_t>(need - free, 64ULL << 20));
             if (!freed) { break; }
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
         }
-        if (!streams.borrow(std::size_t(n) * span_row) || !words.borrow(words.bytes)) {
+        if (!streams.borrow(std::size_t(n) * span_row) ||
+            (with_words && !words.borrow(words.bytes))) {
             streams.release();
             words.release();
             words_active = words.baseline;
@@ -721,7 +785,7 @@ struct Executor::Impl {
                          n);
             return false;
         }
-        words_active = words.bytes;
+        words_active = with_words ? words.bytes : words.baseline;
         return true;
     }
 
@@ -1459,7 +1523,7 @@ struct Executor::Impl {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
-    void run(Parts parts, int n, int limit, int rows, int first) {
+    void run(Parts parts, int n, int limit, int rows, int first, int staged = 0) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -1469,7 +1533,12 @@ struct Executor::Impl {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
-        kernels::embed(ids, model.embedding, residual, n, stream);
+        if (model.rows) {
+            kernels::embed(nullptr, scratch.p, residual + std::size_t(staged) * 3 * hidden,
+                           n - staged, stream);
+        } else {
+            kernels::embed(ids, model.embedding, residual, n, stream);
+        }
         const bool image = model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
@@ -1585,7 +1654,9 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
-            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
+            const std::vector<std::int32_t> zeros(n);
+            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0,
+                stage_rows(zeros));
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
@@ -1597,8 +1668,8 @@ struct Executor::Impl {
     // The trail a verification of `slot` writes.
     kernels::Trail trail(std::uint32_t slot) {
         auto& s = sequences.at(slot);
-        if (replays) { return {}; }
-        return {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
+        if (!verification_trail.p || s.proposed == 1) { return {}; }
+        return {static_cast<std::byte*>(verification_trail.p) + s.trail_offset, s.recurrence.bytes};
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
@@ -1619,14 +1690,25 @@ struct Executor::Impl {
         }
         back(seq, seq.position + std::uint32_t(input.size()));
         const int n = int(input.size());
-        if (n > int(options.prefill_chunk) && span_borrow && !borrow_span(n)) {
-            for (int row = 0; row < n; row += int(options.prefill_chunk)) {
-                const int m = std::min(n - row, int(options.prefill_chunk));
-                const bool last = row + m == n;
-                step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
-                     last ? first : 0, verifies);
+        if (n > int(options.prefill_chunk) && span_borrow) {
+            const auto [piece, with_words] = span_that_fits(std::uint32_t(n));
+            if (piece < std::uint32_t(n) || !borrow_span(n, with_words)) {
+                const int step_tokens =
+                    int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
+                if (piece < std::uint32_t(n)) {
+                    std::fprintf(stderr,
+                                 "Mistral 5: prompt-span borrow fits %u of %u tokens; running "
+                                 "in spans of %d\n",
+                                 piece, std::uint32_t(n), step_tokens);
+                }
+                for (int row = 0; row < n; row += step_tokens) {
+                    const int m = std::min(n - row, step_tokens);
+                    const bool last = row + m == n;
+                    step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
+                         last ? first : 0, verifies);
+                }
+                return;
             }
-            return;
         }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
@@ -1636,12 +1718,13 @@ struct Executor::Impl {
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
-            (n == 1 || verifies) && seq.next_image == seq.items.size()) {
+        const int staged = stage_rows(input);
+        if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
+            (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+                int(seq.position) + n, int(rows), int(first), staged);
         }
         if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
         seq.position += std::uint32_t(input.size());
@@ -1687,7 +1770,7 @@ struct Executor::Impl {
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
-            run(Parts(parts).first(count), n, limit, n, int(row));
+            run(Parts(parts).first(count), n, limit, n, int(row), stage_rows(ids));
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }
@@ -1745,12 +1828,29 @@ const Options& Executor::options() const { return impl_->options; }
 
 std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
 
+Memory Executor::rank_memory(std::size_t rank) const {
+    auto& p = *impl_;
+    Memory out;
+    if (rank == 0) {
+        out = p.memory;
+        out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
+        if (p.delivery) { out.experts = p.delivery->memory(); }
+    } else {
+        const auto& peer = p.peers.at(rank);
+        out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes + peer.workspace.bytes;
+        if (peer.delivery) { out.experts = peer.delivery->memory(); }
+    }
+    if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }
+    return out;
+}
+
 Memory Executor::memory() const {
-    auto out            = impl_->memory;
-    out.kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed);
-    if (impl_->delivery) { out.experts = impl_->delivery->memory(); }
+    auto out = rank_memory(0);
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
-        const auto m = impl_->peers[r].delivery->memory();
+        if (!impl_->peers[r].delivery) { continue; }
+        const auto peer = rank_memory(r);
+        out.workspace_bytes += peer.workspace_bytes;
+        const auto& m = peer.experts;
         out.experts.cache_bytes += m.cache_bytes;
         out.experts.bank_bytes += m.bank_bytes;
         out.experts.metadata_bytes += m.metadata_bytes;
@@ -1769,6 +1869,15 @@ cudaStream_t Executor::head_stream() const { return impl_->stream; }
 void Executor::check_experts() const {
     if (impl_->delivery) { impl_->delivery->check(); }
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) { impl_->peers[r].delivery->check(); }
+}
+
+void Executor::prompt_phase(bool active) {
+    if (impl_->delivery && options().sequences == 1)
+        impl_->delivery->prompt_phase(active);
+}
+void Executor::idle_rebalance() {
+    if (impl_->delivery && options().sequences == 1 && impl_->ranges.empty())
+        impl_->delivery->idle_rebalance();
 }
 
 ExpertDeliveryStats Executor::expert_stats() const {
@@ -1836,6 +1945,16 @@ void Executor::warm_up() {
     const auto& profile = options().profile;
     if (p.ranges.empty()) {
         p.delivery->prime(profile ? &*profile : nullptr);
+        const auto memory = p.delivery->memory();
+        std::fprintf(stderr,
+                     "Mistral 5: residency VRAM raw %u slots (%llu MiB, %u locked), "
+                     "VRAM compressed %u blobs / %u experts (%u without a host copy, "
+                     "%llu MiB)\n",
+                     memory.cache_slots + memory.lent_slots,
+                     static_cast<unsigned long long>(memory.cache_bytes >> 20),
+                     memory.locked_slots, memory.compressed_blobs,
+                     memory.compressed_experts, memory.compressed_unique,
+                     static_cast<unsigned long long>(memory.compressed_bytes >> 20));
         return;
     }
     // Each device's slice of the routing profile.
@@ -1960,56 +2079,44 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 }
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
-    std::uint32_t first = 0;
+    auto& p = *impl_;
+    std::size_t rows = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        auto& s         = impl_->sequences.at(slots[i]);
-        const auto part = input.subspan(first, widths[i]);
-        s.proposed.assign(part.begin(), part.end());
-        if (impl_->replays) { impl_->copy(s.recurrence, s.trail, s.recurrence.bytes); }
-        first += widths[i];
+        auto& s = p.sequences.at(slots[i]);
+        if (!widths[i] || widths[i] - 1 > p.options.trail_rows - rows) {
+            throw std::logic_error("Mistral 5 verification exceeds the round capacity");
+        }
+        s.proposed     = widths[i];
+        s.trail_offset = rows * s.recurrence.bytes;
+        rows += widths[i] - 1;
     }
-    impl_->together(slots, input, widths, true);
+    p.together(slots, input, widths, true);
 }
 
 void Executor::commit(Indices slots, Indices kept) {
     auto& p = *impl_;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s                  = p.sequences.at(slots[i]);
-        const auto width         = std::uint32_t(s.proposed.size());
+        const auto width         = s.proposed;
         const std::uint32_t base = s.position - width, end = base + kept[i];
         // A banned word's hold that begins inside the kept tokens: the state after its first
         // `*at - base` of them.
         const auto at       = std::exchange(s.hold_wanted, std::nullopt);
         const bool inside   = at && *at > base && *at <= end;
         const bool midround = inside && *at < end;
-        if (p.replays && (kept[i] < width || midround)) {
-            // The trail keeps the state before the round: the kept tokens run again, in two
-            // parts around a hold among them.
-            s.position = base;
-            p.copy(s.trail, s.recurrence, s.recurrence.bytes);
-            std::uint32_t done = 0;
-            if (midround) {
-                done = *at - base;
-                p.step(slots[i], Tokens(s.proposed).first(done), 0);
-                p.keep(s);
-            }
-            if (kept[i] > done) {
-                p.step(slots[i], Tokens(s.proposed).subspan(done, kept[i] - done), 0);
-            }
-        } else {
-            if (midround) {
-                p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
-                s.held_at = *at;
-            }
-            if (kept[i] < width) {
-                if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
-                s.position = end;
-                p.copy(s.trail, s.recurrence, s.recurrence.bytes,
-                       (kept[i] - 1) * s.recurrence.bytes);
-            }
+        if (midround) {
+            p.copy(p.verification_trail, s.held, s.held.bytes,
+                   s.trail_offset + (*at - base - 1) * s.recurrence.bytes);
+            s.held_at = *at;
+        }
+        if (kept[i] < width) {
+            if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
+            s.position = end;
+            p.copy(p.verification_trail, s.recurrence, s.recurrence.bytes,
+                   s.trail_offset + (kept[i] - 1) * s.recurrence.bytes);
         }
         if (inside && !midround) { p.keep(s); }
-        s.proposed.clear();
+        s.proposed = 0;
     }
 }
 
@@ -2019,9 +2126,9 @@ void Executor::hold(std::uint32_t slot, std::uint32_t at) {
     s.held_at.reset();
     s.hold_wanted.reset();
     if (!s.held.p) { return; }
-    if (s.proposed.empty()) {
+    if (!s.proposed) {
         if (at == s.position) { p.keep(s); }
-    } else if (at > s.position - s.proposed.size() && at <= s.position) {
+    } else if (at > s.position - s.proposed && at <= s.position) {
         s.hold_wanted = at;
     }
 }
@@ -2033,7 +2140,7 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
     if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
     p.copy(s.held, s.recurrence);
     s.position = *s.held_at;
-    s.proposed.clear();
+    s.proposed = 0;
     return true;
 }
 

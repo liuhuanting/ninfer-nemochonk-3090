@@ -1,6 +1,8 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
+#include "core/expert_pin_exchange.h"
+#include "core/mxfp4_rans.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
@@ -691,13 +693,22 @@ int admission_boundaries(DeviceContext& device) {
         // Every miss needs a layer bank: with nothing available it is refused before allocation.
         options.keep_free_bytes = std::numeric_limits<std::uint64_t>::max();
         options.cache_bytes = 0;
+        options.residents   = expert_residents(3ULL << 30, 1ULL << 30);
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
         catch (const DeviceMemoryExhausted& error) {
-            rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
+            const std::string what = error.what();
+            // The error names the device it ran short on and what its owner placed there.
+            rejected = what.find("expert delivery: a layer bank") == 0 &&
+                       what.find("CUDA device " + std::to_string(device.device) + " (") !=
+                           std::string::npos &&
+                       what.find(", 3072 MiB of weights, 1024 MiB of attention caches and "
+                                 "states among them") != std::string::npos;
+            if (!rejected) { throw std::runtime_error(what); }
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }
         // The exact zero-cache boundary remains valid, both explicitly and automatically.
+        options.residents.clear();
         options.keep_free_bytes = 0;
         std::uint64_t mandatory_backing = 0;
         {
@@ -734,7 +745,8 @@ int admission_boundaries(DeviceContext& device) {
                 rejected = false;
                 try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
                 catch (const std::invalid_argument& error) {
-                    rejected = std::string(error.what()).find("but only 256 remain") != std::string::npos;
+                    rejected = std::string(error.what()).find("has only 256 bytes left") !=
+                               std::string::npos;
                     if (!rejected) { throw std::runtime_error(error.what()); }
                 }
                 if (!rejected) { throw std::runtime_error("VMM cache rounding consumed the reserve"); }
@@ -1407,9 +1419,211 @@ int alignment(DeviceContext& device) {
     return failures ? 1 : 0;
 }
 
+// NMR1 experts through the whole delivery: pinned-arena and sidecar-file blobs decode on
+// the GPU into slots and banks, the compressed tier retains and serves them, and elastic
+// shrink/grow drops and restores the tier without losing a byte.
+constexpr int kRLayers = 2, kRExperts = 8, kRPairs = 64;
+constexpr std::uint32_t kRRaw = 2 * std::uint32_t(kMxfp4SegmentBytes);
+
+__global__ void rans_inspect(const void* const* table, const std::int32_t* ids, int pairs,
+                             const unsigned char* expected, int layer,
+                             unsigned long long* failures, unsigned long long* visited) {
+    const int p = blockIdx.x;
+    if (p >= pairs || ids[p] < 0) { return; }
+    const int expert = ids[p];
+    if (threadIdx.x == 0) { atomicAdd(visited, 1ull); }
+    for (int b = 0; b < 2; ++b) {
+        const auto* data = static_cast<const unsigned char*>(table[b * kRExperts + expert]);
+        if (!data) { if (!threadIdx.x) { atomicAdd(failures, 1ull); } continue; }
+        const auto* want = expected + ((std::size_t(layer) * kRExperts + expert) * 2 + b) * kRRaw;
+        for (std::uint32_t at = threadIdx.x; at < kRRaw; at += blockDim.x) {
+            if (data[at] != want[at]) { atomicAdd(failures, 1ull); }
+        }
+        const auto* next_want =
+            expected + ((std::size_t(layer) * kRExperts + expert + 1) * 2 + b) * kRRaw;
+        for (int at = int(threadIdx.x); at < kTail; at += int(blockDim.x)) {
+            const unsigned char value = data[kRRaw + at];
+            if (value && (expert + 1 == kRExperts || value != next_want[at])) {
+                atomicAdd(failures, 1ull);
+            }
+        }
+    }
+}
+
+std::vector<unsigned char> rans_blob(int layer, int expert, int blob) {
+    std::vector<unsigned char> raw(kRRaw);
+    std::uint64_t state = 0x9e3779b97f4a7c15ull + std::uint64_t(layer * 131 + expert * 17 + blob);
+    const auto next = [&] {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        return std::uint32_t(state >> 32);
+    };
+    static constexpr unsigned char kNibble[32] = {0,0,0,0,1,1,1,2,2,3,4,5,6,7,8,8,
+                                                  9,9,10,10,11,12,13,14,15,0,1,2,8,9,3,11};
+    for (std::size_t at = 0; at < raw.size(); at += kMxfp4BlockBytes) {
+        const std::uint32_t r = next() % 100;
+        raw[at] = r < 8 ? 117 : r < 22 ? 119 : r < 62 ? 120 : r < 86 ? 121 : r < 96 ? 122 : 124;
+        for (int j = 1; j <= 16; ++j) {
+            raw[at + j] = static_cast<unsigned char>(kNibble[next() & 31] | (kNibble[next() & 31] << 4));
+        }
+    }
+    return raw;
+}
+
+int rans_delivery(DeviceContext& device, const std::filesystem::path& path) {
+    if (vmm::granularity(device.device) == 0) { return 0; }
+    std::vector<unsigned char> expected;
+    std::vector<ExpertDeliveryLayer> layers;
+    std::vector<std::unique_ptr<PinnedHostBuffer>> pinned;
+    const auto sidecar = path / "rans-sidecar.bin";
+    std::ofstream out(sidecar, std::ios::binary);
+    if (!out) { return 1; }
+    std::uint64_t file_at = 0;
+    std::vector<unsigned char> wire(kRRaw);
+    for (int l = 0; l < kRLayers; ++l) {
+        ExpertDeliveryLayer layer;
+        layer.aliases = {{0, 0}, {1, 0}};
+        // One pinned arena a layer: blobs at 256-byte offsets, as the load compaction lays them.
+        pinned.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(kRExperts) * 2 * kRRaw));
+        auto* arena = static_cast<std::byte*>(pinned.back()->data());
+        std::size_t cursor = 0;
+        for (int e = 0; e < kRExperts; ++e) {
+            std::vector<ExpertBlob> expert;
+            for (int b = 0; b < 2; ++b) {
+                auto raw = rans_blob(l, e, b);
+                expected.insert(expected.end(), raw.begin(), raw.end());
+                ExpertBlob blob;
+                blob.bytes = kRRaw;
+                blob.zero_tail = kTail;
+                const std::uint32_t stored = mxfp4_rans_encode(raw.data(), kRRaw, wire.data());
+                if (stored == kRRaw) { return 1; }
+                if (e < kRExperts / 2) {
+                    std::memcpy(arena + cursor, wire.data(), stored);
+                    blob.pinned = arena + cursor;
+                    blob.pinned_region = reinterpret_cast<std::uintptr_t>(arena);
+                    blob.origin = {{0, file_at, stored}};
+                    blob.origin_stored = stored;
+                    cursor += (stored + 255) / 256 * 256;
+                } else {
+                    blob.extents = {{0, file_at, stored}};
+                }
+                out.write(reinterpret_cast<const char*>(wire.data()), stored);
+                file_at += stored;
+                blob.stored_bytes = stored;
+                expert.push_back(std::move(blob));
+            }
+            layer.experts.push_back(std::move(expert));
+        }
+        layers.push_back(std::move(layer));
+    }
+    out.close();
+    ExpertDeliveryOptions options;
+    options.copy_kernel = copy_kernel;
+    options.pair_capacity = kRPairs;
+    options.top_k = 4;
+    options.tier.cost_aware = true;
+    options.lock_primed = true;
+    options.elastic = true;
+    options.rans_vram_bytes = 4ULL << 20;
+    options.cache_bytes = 3ULL << 20;
+    options.staging_bytes = 256ULL << 10;
+    ExpertDelivery delivery(device.rank(0), {sidecar}, std::move(layers), options);
+    DeviceBuffer ids(kRPairs * 4), failures(8), visited(8), want(expected.size());
+    want.copy_from_host(expected.data(), expected.size());
+    failures.fill();
+    visited.fill();
+    std::vector<std::vector<std::uint64_t>> profile(kRLayers,
+                                                    std::vector<std::uint64_t>(kRExperts, 1));
+    delivery.prime(&profile);
+    const auto check = [&](const char* what) {
+        for (int round = 0; round < 3; ++round) {
+            std::array<std::int32_t, kRPairs> routed{};
+            for (int i = 0; i < kRPairs; ++i) { routed[i] = (i * 7 + round * 3) % kRExperts; }
+            ids.copy_from_host(routed.data(), sizeof(routed));
+            for (int l = 0; l < kRLayers; ++l) {
+                const auto call = delivery.begin(
+                    l, static_cast<const std::int32_t*>(ids.p), kRPairs, device.stream);
+                rans_inspect<<<kRPairs, 64, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kRPairs,
+                    static_cast<const unsigned char*>(want.p), l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                rans_inspect<<<kRPairs, 64, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kRPairs,
+                    static_cast<const unsigned char*>(want.p), l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        unsigned long long bad = 0;
+        failures.copy_to_host(&bad, sizeof(bad));
+        std::printf("rans delivery %s: errors=%llu\n", what, bad);
+        return bad != 0;
+    };
+    int failed = check("prime and passes");
+    const auto memory = delivery.memory();
+    std::printf("rans delivery: slots=%u locked=%u tier blobs=%u experts=%u unique=%u "
+                "compressed=%llu MiB staging=%llu MiB\n",
+                memory.cache_slots, memory.locked_slots, memory.compressed_blobs,
+                memory.compressed_experts, memory.compressed_unique,
+                static_cast<unsigned long long>(memory.compressed_bytes >> 20),
+                static_cast<unsigned long long>(memory.rans_staging_bytes >> 20));
+    if (!memory.compressed_bytes || !memory.compressed_blobs || !memory.locked_slots) {
+        failed = 1;
+    }
+    const auto slots_before = memory.cache_slots;
+    if (delivery.shrink_cache(64ULL << 20) == 0) { failed = 1; }
+    const auto shrunk = delivery.memory();
+    if (shrunk.compressed_bytes != 0 || shrunk.cache_slots >= slots_before) { failed = 1; }
+    failed |= check("after shrink");
+    delivery.grow_cache();
+    const auto grown = delivery.memory();
+    if (grown.cache_slots < slots_before || !grown.compressed_bytes) { failed = 1; }
+    failed |= check("after grow");
+    const auto stats = delivery.stats();
+    // Stored bytes crossed the bus, not raw bytes: well under the raw volume routed.
+    if (!stats.misses || stats.copied_bytes >= stats.misses * std::uint64_t(kRRaw)) {
+        failed = 1;
+    }
+    return failed;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        unsigned char pin = 7;
+        std::vector<ExpertBlob> a(1), b(1);
+        a[0].bytes = b[0].bytes = 1;
+        a[0].origin = {{0, 5, 1}};
+        b[0].extents = {{0, 6, 1}};
+        auto fetch = [](bool hot, std::size_t, void* p) {
+            *static_cast<unsigned char*>(p) = hot ? 7 : 9;
+        };
+        try {
+            exchange_verified_pins(a, b, fetch);
+            return 1;
+        } catch (const std::invalid_argument&) {}
+        a[0].pinned = a[0].movable_pin = &pin;
+        exchange_verified_pins(a, b, fetch);
+        if (pin != 9 || a[0].pinned || a[0].extents.at(0).offset != 5 ||
+            b[0].pinned != &pin || b[0].origin.at(0).offset != 6) return 1;
+        ExpertTier policy({4}, {0}, {.cost_aware = true});
+        policy.observe(ExpertTier::Service::Ram, 260);
+        policy.observe(ExpertTier::Service::File, 1560);
+        policy.backing(0, 0, true);
+        policy.set(0, 0, ExpertTier::State::Held);
+        policy.set(0, 1, ExpertTier::State::Held);
+        policy.set(0, 2, ExpertTier::State::Pending);
+        policy.route(0, 0, 5);
+        policy.route(0, 1, 6);
+        policy.route(0, 3, 14);
+        const auto swaps = policy.settle();
+        if (swaps.size() != 1 || swaps[0].out != 1 || swaps[0].in != 3) return 1;
+        const unsigned char busy[]{1, 1, 0, 0};
+        if (policy.admission_victim(0, 3, 100, busy).expert >= 0) return 1;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) { return 77; }
     try {
@@ -1450,6 +1664,7 @@ int main(int argc, char** argv) {
             disk_reads = {};
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
+            failures += rans_delivery(device, path);
             failures += tier_policy(device);
             failures += slot_pools(device);
             failures += alignment(device);

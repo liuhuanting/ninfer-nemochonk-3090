@@ -124,6 +124,9 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
         e["ahead_issued"] = stats.experts.ahead_issued;
         e["ahead_landed"] = stats.experts.ahead_landed;
         e["bank_wait_ns"] = stats.experts.bank_wait_ns;
+        e["ram_miss_count"] = stats.experts.ram_miss_count;
+        e["file_miss_count"] = stats.experts.file_miss_count;
+        e["tier_cost_ratio"] = stats.experts.tier_cost_ratio;
     }
     Json entries = Json::array();
     for (std::uint32_t i = 0; i < stats.queue_entries; ++i) {

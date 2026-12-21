@@ -18,6 +18,7 @@
 namespace ninfer {
 
 struct RankContext;
+class RouteTrace;
 
 // A blob is copied without decoding or repacking. File extents concatenate in order.
 struct ExpertExtent {
@@ -37,6 +38,16 @@ struct ExpertBlob {
     // Zero bytes a kernel may read past the blob's end (whole K steps past a row's end decode the
     // following bytes as blocks of the same format, so they must be zeros or that format's data).
     std::uint64_t zero_tail = 0;
+    // Immutable file address retained while a movable pin owns this payload.
+    std::vector<ExpertExtent> origin;
+    void* movable_pin = nullptr;
+    // NMR1-compressed payload (core/mxfp4_rans.h): `bytes` raw bytes stored in this many
+    // bytes at `pinned` (a host compressed arena) or in `extents` (a sidecar file), decoded
+    // on the device into the raw slot a copy would have filled. Zero: stored verbatim.
+    std::uint64_t stored_bytes = 0;
+    // The stored size of the `origin` payload in the same sense (0: the origin is raw), so
+    // an idle pin exchange can hand an arena expert back to its file source exactly.
+    std::uint64_t origin_stored = 0;
 };
 struct ExpertAlias {
     std::size_t blob = 0;
@@ -67,6 +78,10 @@ public:
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
+        // rans[i][b]: the NMR1 stored size of blobs[i][b] when it holds a compressed payload
+        // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`;
+        // empty when the delivery has no compressed experts.
+        std::span<const std::vector<std::uint32_t>> rans;
     };
 
     struct Done {
@@ -102,6 +117,9 @@ struct ExpertDeliveryOptions {
     // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
     // left it to this cache) keeps the slot: the tier never takes it as a victim.
     bool lock_primed = false;
+    // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
+    // weights, 9,216 MiB of attention caches for 393,216 positions".
+    std::string residents;
     std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -113,6 +131,11 @@ struct ExpertDeliveryOptions {
     // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
     // and the next wide call takes its bank back.
     bool lend_banks = true;
+    // A secondary device tier of NMR1-compressed experts beside the raw cache, at most this
+    // many bytes of it: misses it holds decode on the device instead of crossing the bus.
+    // Its entries are never a sole copy, and shrink_cache gives its memory back first.
+    // Zero (default): no compressed tier.
+    std::uint64_t rans_vram_bytes = 0;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
     // can give slots back to memory that grows (shrink_cache) and take them again (grow_cache).
@@ -131,7 +154,14 @@ struct ExpertDeliveryOptions {
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
+    std::shared_ptr<RouteTrace> trace;
 };
+// ExpertDeliveryOptions::residents from what the owner placed on the device: its share of the
+// weights and, where the owner sizes them before the delivery, its attention caches and workspace
+// (0 leaves one out).
+[[nodiscard]] std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes = 0,
+                                           std::uint64_t workspace_bytes = 0);
+
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
@@ -149,6 +179,8 @@ struct ExpertDeliveryStats {
     std::uint64_t ahead_needed = 0, ahead_issued = 0, ahead_landed = 0;
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
+    std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
+    float tier_cost_ratio = 1;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -169,6 +201,9 @@ struct ExpertDeliveryStats {
     now.lent_admissions -= start.lent_admissions;
     now.lent_evictions -= start.lent_evictions;
     now.read_bytes -= start.read_bytes;
+    now.ram_miss_count -= start.ram_miss_count;
+    now.file_miss_count -= start.file_miss_count;
+    now.miss_read_bytes -= start.miss_read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
     now.ahead_asked -= start.ahead_asked;
@@ -200,6 +235,10 @@ struct ExpertDeliveryStats {
     a.lent_admissions += b.lent_admissions;
     a.lent_evictions += b.lent_evictions;
     a.read_bytes += b.read_bytes;
+    a.ram_miss_count += b.ram_miss_count;
+    a.file_miss_count += b.file_miss_count;
+    a.miss_read_bytes += b.miss_read_bytes;
+    if (b.requests) a.tier_cost_ratio = b.tier_cost_ratio;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
     a.ahead_asked += b.ahead_asked;
@@ -215,6 +254,12 @@ struct ExpertDeliveryStats {
 }
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
+    // The compressed tier's mapped bytes and how many blobs it holds, and the NMR1 decode
+    // staging arenas' bytes (in metadata_bytes as well).
+    std::uint64_t compressed_bytes = 0, rans_staging_bytes = 0;
+    // Blobs held, experts with both blobs held, and of those the experts with no host
+    // copy (the tier is their only off-NVMe home beside a device slot).
+    std::uint32_t compressed_blobs = 0, compressed_experts = 0, compressed_unique = 0;
     // Physical granules containing primed experts locked against eviction, and their slot count.
     std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
@@ -252,7 +297,8 @@ struct ExpertDeliveryMemory {
 // its least routed expert the call does not route, and stays there for later calls. A round
 // candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
 // so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills.
+// misses and takes back the bank it fills. A call that routes every expert without CPU
+// operands also takes back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,
@@ -300,6 +346,8 @@ public:
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
+    void prompt_phase(bool active);
+    std::size_t idle_rebalance();
     void invalidate();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency

@@ -29,20 +29,46 @@ starts the API server. Choose the expert placement for your machine.
   before the context, workspace, image encoder and drafter.
 
 With host or disk placement, the device holds about 6.3 GiB of fixed text weights, banks for
-one or two layers' experts, and a cache sized from free memory. The 1.5 GiB token embedding then
-stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
+one or two layers' experts, and a cache sized from free memory. The host embedding stores each BF16 row independently with
+rANS exponents and literal sign and fraction bits. Loading verifies every word, and the CPU
+expands requested rows into the existing GPU workspace. The expert pinning limit gains
+the net bytes saved after staging. MTP and incompressible tables use mapped RAM; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
+The adaptive tier prices misses by the moving mean of RAM, file and CPU service. `/stats`
+separates demand file bytes from background reads and reports miss counts by backing.
+For a single sequence, the final prompt chunk seeds decode. With `--expert-lock`,
+an idle exchange can move up to 32 locks (64 per load) to hotter verified duplicates.
+`--expert-direct-io` opts cold demand reads into Linux io_uring and O_DIRECT; unsupported
+reads fall back to buffered pread. `--route-trace PATH` creates an exclusive, bounded
+1 GiB binary trace of route IDs, hits, backing, service times, draft decisions, process
+faults and CUPTI intervals (Linux CUDA 13.3, one GPU, one sequence, host or disk experts).
+Moving the file between requests closes the capture at the next request.
+
 With offloaded experts, automatic cache sizing and CUDA virtual memory, the executor
 reserves the full `--max-context` range and maps the pages needed through the current
 256-position tile. The expert cache lends memory back as sequences grow, including with MTP. Pipeline
 stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 10,240 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
-their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
+their own while the previous layer's chunks compute. After decode borrows the two layer
+banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
+both banks. It does this when a previous pass identified the next layer, so its transfer can
+start during the first layer.
+
+A transfer test on a 350 W RTX 3090 (PCIe 4 x16, Linux, CUDA 13.4) used four synthetic
+layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
+twice. Between spans, four decode passes routed five experts per layer. With pinned RAM
+and no persistent cache, prefetch covered three layers instead of two. Across five
+resumed spans, the median wait for layer two fell from 65.16 to 51.79 ms. The first wait
+rose from 65.44 to 66.09 ms. The median span took 275.00 instead of 287.50 ms and copied
+6,845 instead of 6,828 MB. The cold span took 275.71 instead of 275.35 ms. This test
+checks transferred data and excludes model arithmetic.
+
+The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
@@ -57,6 +83,14 @@ or `max`. The model can emit a reasoning block even at low effort. `--no-thinkin
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
 
+By default, the next user message removes earlier assistant reasoning from the prompt.
+The model still sees its reasoning while it waits for tool results in the current turn.
+Use `--preserve-thinking` or set `preserve_thinking` to true on a request to keep earlier
+reasoning. The engine also applies this rule to files with older embedded templates.
+
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
+
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
@@ -65,8 +99,11 @@ are not one JSON object, or that the output limit cuts off, stays in the content
 forced function and a response format beside tools constrain the calls with a grammar; a response
 format leaves no room for a reasoning block.
 
-A JSON Schema response format goes into the model settings before the reasoning effort,
-`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "high"}[/MODEL_SETTINGS]`, as
+A structured response defaults to final content only. Without a reasoning setting or budget
+on the request, the server selects low effort even with `--default-reasoning-effort high`.
+An explicit request can set high effort in the prompt, but the grammar still requires final
+content from the first token. The default JSON Schema settings are
+`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "low"}[/MODEL_SETTINGS]`, as
 mistral-common and Mistral's vLLM fork write it; a JSON object format puts
 `{"anyOf": [{"type": "object"}, {"type": "array"}]}` there. Serving's format instruction is added
 to the system prompt as for the other families; `--no-structured-output-instruction` leaves the
@@ -100,8 +137,12 @@ and verifies every draft the floor keeps. It is not faster than the default: on 
 host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
 and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
 against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's
-BF16 matrix. A verification keeps the recurrent state after every token, so a round that rejects
-drafts continues from the last accepted one without another pass. `--lookup-ngram N` sets the
+BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
+drafts continues from the last accepted one without another pass. The startup log gives the size
+of the verification trail. All slots share it. One decoding request can use the full draft width,
+two or three use at most one draft each, and four or more decode without drafts. With seven lookup
+drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
+including at `--max-concurrency 8`. `--lookup-ngram N` sets the
 lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
 
 ## Measurements
@@ -179,6 +220,47 @@ gets alone:
 | RTX PRO 6000 | GPU | 167.9 | 275.1 | 403.7 | 564.6 |
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
+
+### AVX2 host experts
+
+For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
+codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
+four inputs share a scaled lookup table as before. Both paths use the same FP32 sums,
+activation and BF16 rounding as the GPU. The AVX2 backend already requires F16C.
+
+Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
+uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
+matrices from the Nano artifact. The remaining weights are synthetic, including all Flash
+weights.
+
+| CPU | Nano up | Nano down | Flash up | Flash down |
+|---|---:|---:|---:|---:|
+| EPYC 7V13 | 10.8% | 9.7% | 10.1% | 10.6% |
+| Ryzen 9 5900 | 11.3% | 12.1% | 11.6% | 11.9% |
+
+The new path took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
+longer.
+
+For the CLI comparison, Nano used host experts on the EPYC and an RTX 4090 at 450 W
+(Linux, CUDA 13.4.92, context 8,192, FP8 KV, 12.1 GiB expert cache, 15 CPU workers).
+Each cell compares two runs per build in ABBA order on a greedy arithmetic request
+with 192 generated tokens and default drafting. Times exclude loading. A DMA share of zero
+assigns eligible misses to the CPU. All four runs per setting returned identical
+token IDs and text.
+
+| DMA share | Input tokens | First token, s | Prefill tok/s | Decode tok/s | Total request, s |
+|---|---:|---:|---:|---:|---:|
+| auto | 223 | 0.856 → 0.842 | 261 → 265 | 130.7 → 136.0 | 2.318 → 2.247 |
+| 0 | 223 | 0.837 → 0.841 | 267 → 266 | 108.9 → 115.0 | 2.590 → 2.502 |
+
+With `--expert-dma-share auto`, the CPU handled 4.7% to 5.0% of expert routes.
+Decode throughput changed by +8.33% and −0.02% in the two pairs. The automatic split
+depends on measured CPU and transfer speeds.
+
+With `--expert-dma-share 0`, the CPU handled 11.8% of expert routes.
+Decode throughput changed by +5.62% and +5.42% in the two pairs.
+Time to first token increased by 0.50% on average. Two pairs on one prompt cannot
+predict a gain across prompts and hosts.
 
 ## Expert parallelism
 

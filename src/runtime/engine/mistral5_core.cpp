@@ -1,7 +1,9 @@
 #include "runtime/engine/mistral5_core.h"
+#include "core/route_trace.h"
 
 #include "core/startup.h"
 #include "models/expert_profile.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
@@ -124,11 +126,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         options.expert_residency == ExpertResidency::Device ? 8192U : 2048U;
     const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
                                    std::max(256U, options.max_context)});
+    const std::uint32_t lookup_tokens = lookup_round_width(
+        spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Mistral 5 Nano");
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
                       hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
                       ceiling, options.dense_bits, options.lm_head_q6, mtp, draft_head,
                       options.enable_vision,
-                      options.embedding_residency == EmbeddingResidency::Host, device,
+                      options.embedding_residency == EmbeddingResidency::Host,
+                      lookup_tokens, hybrid.expert_rans, hybrid.rans_cache, device,
                       &options.startup_observer);
     device.synchronize();
     materialize.complete();
@@ -162,13 +167,20 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
+    if (!hybrid.route_trace.empty()) {
+        if (options.max_concurrency != 1 || device.size() != 1 ||
+            options.expert_residency == ExpertResidency::Device)
+            throw std::invalid_argument("--route-trace needs one sequence, one GPU and offloaded experts");
+        run.trace = std::make_shared<RouteTrace>(hybrid.route_trace);
+    }
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                           "Mistral 5 Nano");
+    run.lookup_tokens = lookup_tokens;
+    run.trail_rows =
+        verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.holds       = options.structured_output;
@@ -178,6 +190,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
+    run.disk.cold_direct   = hybrid.expert_direct_io;
+    // The GPU decoder runs several times PCIe speed, so a compressed victim tier beside
+    // the raw cache is worth its granules; it yields them back first as the KV grows.
+    run.rans_vram_bytes    = hybrid.expert_rans ? (2048ULL << 20) : 0;
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
     run.fast_prefill       = options.fast_prefill;
@@ -211,6 +227,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (run.trail_rows) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",
+                           run.trail_rows, double(memory.trail_bytes) / 1048576);
+    }
     if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
         std::string list;
         for (const auto& [first, last] : ranges) {

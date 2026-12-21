@@ -10,6 +10,7 @@ namespace ninfer::models::mistral5 {
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
     // word's hold began, in a buffer of that state's size, and can return there (hold()).
@@ -18,6 +19,7 @@ struct Options {
     KvForm kv_form = KvForm::Exact;
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
+    std::uint64_t rans_vram_bytes{}; // ExpertDeliveryOptions::rans_vram_bytes
     bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
     bool adaptive_cache{}; // lend unused KV backing to the expert cache
     std::optional<ExpertRouteCounts> profile;
@@ -35,12 +37,14 @@ struct Options {
     // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
     bool fast_prefill{};
+    std::shared_ptr<RouteTrace> trace;
 };
 
 struct Memory {
     // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
     // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    std::uint64_t trail_bytes{}; // included in kv_bytes
     bool kv_grows{};
     ExpertDeliveryMemory experts;
 };
@@ -62,9 +66,12 @@ public:
     ~Executor();
     const Options& options() const;
     Memory memory() const;
+    Memory rank_memory(std::size_t rank) const;
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
+    void prompt_phase(bool active);
+    void idle_rebalance();
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description

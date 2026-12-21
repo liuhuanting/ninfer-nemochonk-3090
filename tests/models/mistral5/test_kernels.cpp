@@ -1,6 +1,8 @@
 // FP64 references over the actual BF16 inputs, at the Nano release's head and expert sizes.
 #include "models/mistral5/cpu_experts.h"
+#include "models/mistral5/cpu_rows.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/model.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
@@ -600,6 +602,44 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
                    std::string("CPU expert rows differ from the GPU's, ") +
                        ops::gguf_cpu_backend_name(backend));
         }
+    }
+}
+
+// The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+void single_expert_scales() {
+    using Backend = ops::GgufCpuBackend;
+    if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
+    constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+    std::vector<std::byte> up(32 * 17), down(32 * 17);
+    for (int r = 0; r < 32; ++r) {
+        up[17 * r] = std::byte{157};
+        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
+        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+    }
+    // This tree's CpuExperts fixes Nano's latent/width, so drive the one-input AVX2
+    // rows (the same single() the expert products take) through both phases directly.
+    std::vector<float> x(32, 0.0F), middle(32, 0.0F), y(32, 0.0F);
+    x[0] = 0x1p-30F;
+    CpuRowsCall call;
+    call.k       = 32;
+    call.begin   = 0;
+    call.end     = 32;
+    call.columns = 1;
+    call.weights = reinterpret_cast<const std::uint8_t*>(up.data());
+    call.x[0]    = x.data();
+    call.out[0]  = middle.data();
+    call.activate = true;
+    cpu_rows_avx2(call);
+    call.weights  = reinterpret_cast<const std::uint8_t*>(down.data());
+    call.x[0]     = middle.data();
+    call.out[0]   = y.data();
+    call.activate = false;
+    cpu_rows_avx2(call);
+    for (int r = 0; r < 32; ++r) {
+        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
+        expect(y[r] == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
     }
 }
 
@@ -1323,11 +1363,29 @@ void pixtral() {
 
 std::string fp8_rows_mismatch(); // test_fp8_rows.cu
 
+// The prompt-span borrow gate: backed KV is not charged against the cache a second time. The
+// first case is schllm's live refusal under the old kv_backed charge (586088448 + 411041792 >
+// 964689920), which collapsed every wide span to single chunks and doubled prefill reads.
+void prompt_span_borrow_math() {
+    const std::uint64_t mib = 1ULL << 20;
+    expect(prompt_span_borrow_fits(411041792ULL, 15573450752ULL, 14608760832ULL, 473 * mib,
+                                   512 * mib),
+           "prompt-span borrow: the live 392 MiB borrow fits beside the locked experts");
+    expect(!prompt_span_borrow_fits(1200 * mib, 15573450752ULL, 14608760832ULL, 473 * mib,
+                                    512 * mib),
+           "prompt-span borrow: a borrow past cache - locked + free - keep is refused");
+    expect(prompt_span_borrow_fits(100 * mib, 100 * mib, 100 * mib, 700 * mib, 512 * mib),
+           "prompt-span borrow: free memory beyond keep counts when the cache is all locked");
+    expect(!prompt_span_borrow_fits(1, 100 * mib, 200 * mib, 0, 512 * mib),
+           "prompt-span borrow: locked past the cache leaves nothing to borrow");
+}
+
 int main() {
     int devices = 0;
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
+        prompt_span_borrow_math();
         wide(1, true);
         wide(5, true);
         wide(3, false);
@@ -1397,6 +1455,7 @@ int main() {
             coded_attention(form, name, 6000, 17, key_bound, value_bound);
         }
         draft();
+        single_expert_scales();
         pixtral();
         // Each 4096-token scoring window feeds all but the final token, 256 rows at a time.
         std::vector<int> chunks(16, 256);

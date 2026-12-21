@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/file_read_error.h"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -8,10 +9,15 @@
 
 namespace ninfer {
 
+struct DirectReadUnsupported : FileReadError {
+    using FileReadError::FileReadError;
+};
+
 struct QueuedFileRead {
     std::size_t file = 0;
     std::uint64_t offset = 0;
     std::span<std::uint8_t> destination;
+    bool sector_aligned = false;
 };
 
 // A bounded OS queue for positioned reads into host memory. Call read() from the owning

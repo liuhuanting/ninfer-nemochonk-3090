@@ -5,6 +5,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/route_trace.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
@@ -22,12 +23,15 @@
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
+#include "runtime/contract/lookup_gate.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
@@ -190,6 +194,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    runtime::LookupGate lookup_gate;       // whether its lookup rounds pay (lookup_gate.h)
 };
 
 template<class Instance>
@@ -253,6 +258,12 @@ struct SequenceCore<Instance>::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
+    // Plain-step costs every request's lookup gate prices against (lookup_gate.h): EMAs
+    // of seconds and delivery misses a committed token, and of the file share of misses.
+    struct PlainCost {
+        double seconds = 0, misses = 0, file_share = 0;
+        std::uint64_t steps = 0;
+    } plain_cost;
     // With --adaptive-mtp, the drafter's drafts a round proposes, 1..model_drafts. Each request
     // verifies every draft its floor and budget leave: a plan that verified fewer of the drafts
     // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
@@ -292,6 +303,8 @@ struct SequenceCore<Instance>::Impl {
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
+    RouteTrace* trace = nullptr;
+    bool trace_prompt = false;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
 
@@ -337,6 +350,8 @@ struct SequenceCore<Instance>::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        if constexpr (requires { instance.executor->options().trace.get(); })
+            trace = instance.executor->options().trace.get();
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -679,7 +694,15 @@ struct SequenceCore<Instance>::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
+                if (trace) {
+                    trace_prompt = false;
+                    trace->begin();
+                }
                 worked = step();
+                if (trace) trace->end(trace_prompt, !any_active());
+                if constexpr (requires { instance.executor->idle_rebalance(); }) {
+                    if (worked && !any_active()) instance.executor->idle_rebalance();
+                }
                 check_progress();
             } catch (...) { fail_engine(std::current_exception()); }
             publish_stats();
@@ -747,17 +770,13 @@ struct SequenceCore<Instance>::Impl {
     // its prompt wrong or resumed from a wrong prefix, and no later logits have vouched for the
     // images it stored on the way: every stored prefix of its prompt goes, so the same prompt
     // computes again. Later the prompt's logits were finite, and its images stay.
-    [[noreturn]] void throw_numerical_failure(const Request& r) {
-        const std::string where =
-            r.generated.empty() ? std::string("at the end of the prompt")
-                                : "after " + std::to_string(r.generated.size()) + " generated tokens";
+    [[noreturn]] void throw_numerical_failure(const Request& r, TokenId token) {
         if (r.generated.empty()) { drop_stored_prefixes(r); }
-        publish_diagnostic(diagnostics, DiagnosticLevel::Error,
-                           "request %llu: non-finite logits or a token outside the vocabulary %s - "
-                           "ending the request",
-                           static_cast<unsigned long long>(r.id), where.c_str());
-        throw RequestError(RequestErrorKind::NumericalFailure,
-                           "the model produced non-finite logits " + where);
+        const auto index = r.branch_results.size();
+        const bool reading = r.branches && index < r.branches->size();
+        const auto prompt = r.prompt_tokens.size() + (reading ? (*r.branches)[index].tokens.size() : 0);
+        fail_sample(diagnostics, r.id, token == ops::kSamplerNonFiniteToken, r.generated.size(),
+                    numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
@@ -1156,12 +1175,17 @@ struct SequenceCore<Instance>::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
+                if constexpr (requires { instance.executor->prompt_phase(true); })
+                    instance.executor->prompt_phase(true);
+                if (trace) trace_prompt = true;
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
+        if constexpr (requires { instance.executor->prompt_phase(false); })
+            instance.executor->prompt_phase(false);
         decode_step();
         return true;
     }
@@ -1363,7 +1387,8 @@ struct SequenceCore<Instance>::Impl {
             if (token < 0 || std::uint32_t(token) >= domain) {
                 // Non-finite logits (the sampler's marker) or an id outside the vocabulary: the
                 // row's request ends where it takes the token (throw_numerical_failure).
-                out[b] = ops::kSamplerNonFiniteToken;
+                // Keep invalid IDs distinct from the sampler's non-finite marker.
+                out[b] = token == ops::kSamplerNonFiniteToken ? token : kInvalidSampleId;
                 continue;
             }
             out[b] = token;
@@ -1755,6 +1780,7 @@ struct SequenceCore<Instance>::Impl {
         runtime::RawTokenLogprob record;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&record, 1));
+        if (token < 0) { throw_numerical_failure(r, token); }
         if (r.branch_results.empty()) {
             r.branch_token  = token;
             r.branch_record = record;
@@ -1820,7 +1846,7 @@ struct SequenceCore<Instance>::Impl {
                 logits.slice(1, static_cast<std::int32_t>(at), static_cast<std::int32_t>(n));
             sample(rows, ops::kSamplePurposePrefill, sampled, records, &source);
             for (std::size_t k = 0; k < n; ++k) {
-                if (sampled[k] < 0) { throw_numerical_failure(r); }
+                if (sampled[k] < 0) { throw_numerical_failure(r, sampled[k]); }
                 if (r.branch_results.empty()) {
                     r.branch_token  = sampled[k];
                     r.branch_record = records[k];
@@ -1922,7 +1948,7 @@ struct SequenceCore<Instance>::Impl {
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
                 const runtime::RawTokenLogprob* logprob, const Draws& draws) {
-        if (token < 0) { throw_numerical_failure(*request); }
+        if (token < 0) { throw_numerical_failure(*request, token); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
@@ -2124,15 +2150,6 @@ struct SequenceCore<Instance>::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
-    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
-    // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
-    // one draft each and lose with three, four lose with one) sets the same bounds here.
-    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
-                                                    std::uint32_t widest) noexcept {
-        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
-    }
-
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
     // output exact. The count proposed, 0 without a match.
@@ -2192,6 +2209,19 @@ struct SequenceCore<Instance>::Impl {
         // The drafter's drafts a round, and a context lookup's.
         const std::uint32_t steps        = round_drafts(decoding, model_drafts);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        // The lookup gate's view of this step: expert counters before it, and every
+        // decoding request's committed tokens, so its end can price what the step did.
+        ExpertDeliveryStats gate_before{};
+        const bool gate_sampling = lookup_drafts != 0;
+        if (gate_sampling) { gate_before = instance.executor->expert_stats(); }
+        std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gate_from;
+        if (gate_sampling) {
+            for (const Slot& slot : slots) {
+                if (slot.request && slot.request->decoding) {
+                    gate_from.emplace_back(slot.request, slot.request->generated.size());
+                }
+            }
+        }
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2211,10 +2241,14 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                auto& gate = request->lookup_gate;
+                const std::uint32_t allowed = gate.width(lookup_steps);
+                if (!gate.open && allowed == 0) { gate.observe_closed(); }
                 const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                    std::min<std::uint32_t>(allowed, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
-                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                const std::uint32_t found =
+                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2329,6 +2363,74 @@ struct SequenceCore<Instance>::Impl {
                 tokens += request->generated.size() > before ? request->generated.size() - before : 0;
             }
             batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
+        if (gate_sampling && step_seconds > 0) {
+            const auto gate_after = instance.executor->expert_stats();
+            std::size_t tokens    = 0;
+            for (const auto& [request, before] : gate_from) {
+                tokens += request->generated.size() > before
+                              ? request->generated.size() - before
+                              : 0;
+            }
+            const double misses = double(gate_after.misses - gate_before.misses);
+            const double file   = double(gate_after.file_miss_count - gate_before.file_miss_count);
+            const double ram    = double(gate_after.ram_miss_count - gate_before.ram_miss_count);
+            if (file + ram > 0) {
+                plain_cost.file_share =
+                    runtime::LookupGate::ema(plain_cost.file_share, file / (file + ram));
+            }
+            const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
+                                            [](char l) { return l != 0; }) &&
+                                !speculative.empty();
+            if (looked) {
+                for (std::size_t j = 0; j < speculative.size(); ++j) {
+                    if (!looked_up[j]) { continue; }
+                    for (auto& [request, before] : gate_from) {
+                        if (request == speculative[j]) {
+                            const std::size_t committed =
+                                request->generated.size() > before
+                                    ? request->generated.size() - before
+                                    : 0;
+                            request->lookup_gate.observe_round(
+                                committed ? double(committed - 1) : 0.0, step_seconds);
+                        }
+                    }
+                }
+            } else if (!batch.empty() && speculative.empty() && tokens != 0) {
+                plain_cost.seconds = runtime::LookupGate::ema(
+                    plain_cost.seconds, step_seconds / double(tokens));
+                plain_cost.misses = runtime::LookupGate::ema(
+                    plain_cost.misses, misses / double(tokens));
+                ++plain_cost.steps;
+            }
+            if (plain_cost.seconds > 0) {
+                // A RAM miss's measured PCIe service on this class of box; a file miss
+                // costs the tier's live ratio of it. The prediction stands in only until
+                // a request's first measured round (LookupGate::gain).
+                constexpr double kRamMissSeconds = 260e-6;
+                const double miss_cost =
+                    kRamMissSeconds *
+                    (1 + plain_cost.file_share * (double(gate_after.tier_cost_ratio) - 1));
+                const double predicted_round =
+                    plain_cost.seconds + lookup_steps * plain_cost.misses * miss_cost;
+                for (auto& [request, before] : gate_from) {
+                    auto& gate = request->lookup_gate;
+                    if (gate.reprice(plain_cost.seconds, predicted_round,
+                                     lookup_steps / 2.0)) {
+                        std::fprintf(stderr,
+                                     "lookup gate %s (request %llu): G=%.3f ms (accepted "
+                                     "%.2f, round %.3f ms, plain %.3f ms/tok, miss %.3f "
+                                     "ms, file share %.2f)\n",
+                                     gate.open ? "open" : "closed",
+                                     static_cast<unsigned long long>(request->id),
+                                     gate.gain(plain_cost.seconds, predicted_round,
+                                               lookup_steps / 2.0) * 1e3,
+                                     gate.accepted, gate.round_seconds * 1e3,
+                                     plain_cost.seconds * 1e3, miss_cost * 1e3,
+                                     plain_cost.file_share);
+                    }
+                }
+            }
         }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
@@ -2657,11 +2759,12 @@ struct SequenceCore<Instance>::Impl {
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
-            if (std::any_of(run, run + licensed_n, [&](std::int32_t token) {
-                    return token < 0 || std::uint32_t(token) >= domain;
-                })) {
+            const auto bad = std::find_if(run, run + licensed_n, [&](std::int32_t token) {
+                return token < 0 || std::uint32_t(token) >= domain;
+            });
+            if (bad != run + licensed_n) {
                 try {
-                    throw_numerical_failure(r);
+                    throw_numerical_failure(r, *bad);
                 } catch (...) { fail(request, std::current_exception()); }
                 failed[j] = 1;
                 continue;
@@ -2680,6 +2783,7 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
             r.speculative.rounds += 1;
+            if (trace) trace->draft(draft_extents[j], std::uint32_t(drafts_n));
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (looked_up[j] != 0) {
@@ -3191,6 +3295,11 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     stats.experts.routes = experts.pairs;
     stats.experts.hits = experts.pair_hits;
     stats.experts.cpu_routes = experts.cpu_pairs;
+    stats.experts.miss_read_bytes = experts.miss_read_bytes;
+    stats.experts.cache_read_bytes = experts.read_bytes - experts.miss_read_bytes;
+    stats.experts.ram_miss_count = experts.ram_miss_count;
+    stats.experts.file_miss_count = experts.file_miss_count;
+    stats.experts.tier_cost_ratio = experts.tier_cost_ratio;
     stats.experts.admitted = experts.admissions + experts.lent_admissions;
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;

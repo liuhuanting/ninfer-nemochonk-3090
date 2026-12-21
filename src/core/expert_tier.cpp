@@ -25,6 +25,7 @@ ExpertTier::ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint
         pool_count = std::max(pool_count, pools_[l] + 1);
     }
     free_.assign(pool_count, 0);
+    inflation_.resize(pool_count);
     cold_.resize(pool_count);
     cold_next_.assign(pool_count, 0);
     cold_ordered_.assign(pool_count, 0);
@@ -37,21 +38,60 @@ std::size_t ExpertTier::index(std::size_t layer, std::int32_t expert) const {
     return offset_[layer] + std::size_t(expert);
 }
 
+void ExpertTier::observe(Service kind, double us) {
+    if (!options_.cost_aware || !(us > 0) || !std::isfinite(us)) return;
+    double& ema = kind == Service::Ram ? ram_us_ : kind == Service::Cpu ? cpu_us_ : file_us_;
+    ema = ema ? ema + (us - ema) / 32 : us;
+}
+
+void ExpertTier::backing(std::size_t layer, std::int32_t expert, bool file, bool cpu) {
+    auto& entry = entries_[index(layer, expert)];
+    entry.file = file;
+    entry.cpu = cpu;
+}
+
+float ExpertTier::ratio(Service kind) const {
+    const double us = kind == Service::Cpu ? cpu_us_ : kind == Service::Ram ? ram_us_ : file_us_;
+    return ram_us_ && us ? float(std::clamp(us / ram_us_, 1.0, 16.0)) : 1.F;
+}
+
+// A pool contains one slot size B. Express C/B in units of a RAM transfer
+// per slot. A file-backed CPU miss also pays the read part of file service.
+float ExpertTier::key(std::size_t i, float extra) const {
+    const auto& e = entries_[i];
+    if (!options_.cost_aware) return e.count + extra;
+    const float cost = (e.cpu ? ratio(Service::Cpu) : 1.F) + (e.file ? ratio() - 1.F : 0.F);
+    const float age = e.state == State::Out ? inflation_[pools_[layer_of_[i]]] : e.age;
+    return age + (e.count + extra) * std::min(cost, 16.F);
+}
+
+float ExpertTier::priority(std::size_t layer, std::int32_t expert) const {
+    return key(index(layer, expert));
+}
+
 void ExpertTier::route(std::size_t layer, std::span<const std::int32_t> ids) {
     if (layer >= experts_.size()) { throw std::out_of_range("expert tier: no such layer"); }
     for (const std::int32_t id : ids) {
         if (id >= 0 && std::uint32_t(id) < experts_[layer]) {
-            entries_[offset_[layer] + std::size_t(id)].count += 1.0F;
+            route(layer, id, 1.F);
         }
     }
 }
 
 void ExpertTier::route(std::size_t layer, std::int32_t expert, float pairs) {
-    entries_[index(layer, expert)].count += pairs;
+    auto& entry = entries_[index(layer, expert)];
+    entry.count += pairs;
+    entry.age = inflation_[pools_[layer]];
 }
 
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
-    entries_[index(layer, expert)].state = state;
+    const auto i = index(layer, expert);
+    auto& entry = entries_[i];
+    auto& age = inflation_[pools_[layer]];
+    if (options_.cost_aware && state == State::Out && entry.state == State::Held)
+        age = std::max(age, key(i));
+    entry.age = age;
+    entry.state = state;
 }
 
 ExpertTier::State ExpertTier::state(std::size_t layer, std::int32_t expert) const {
@@ -65,7 +105,12 @@ float ExpertTier::count(std::size_t layer, std::int32_t expert) const {
 void ExpertTier::set_free(std::uint32_t pool, std::uint32_t slots) { free_.at(pool) = slots; }
 
 void ExpertTier::reset() {
-    std::fill(entries_.begin(), entries_.end(), Entry{});
+    std::fill(inflation_.begin(), inflation_.end(), 0.F);
+    for (auto& e : entries_) {
+        e.count = e.age = 0;
+        e.cpu = false;
+        e.state = State::Out;
+    }
     std::fill(free_.begin(), free_.end(), 0);
     for (auto& list : cold_) { list.clear(); }
     std::fill(cold_next_.begin(), cold_next_.end(), 0);
@@ -125,7 +170,7 @@ void ExpertTier::refresh_cold() {
     for (auto& list : cold_) { list.clear(); }
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (entries_[i].state == State::Held) {
-            cold_[pools_[layer_of_[i]]].emplace_back(entries_[i].count, i);
+            cold_[pools_[layer_of_[i]]].emplace_back(key(i), i);
         }
     }
     // Most passes admit a few misses: the coldest few hundred serve every scan of a pass.
@@ -146,7 +191,7 @@ void ExpertTier::order_cold(std::uint32_t pool, std::size_t at) {
 ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t expert,
                                                 float pairs,
                                                 std::span<const unsigned char> busy) {
-    const float candidate = entries_[index(layer, expert)].count + pairs;
+    const float candidate = key(index(layer, expert), pairs);
     const std::uint32_t pool = pools_[layer];
     const auto& list         = cold_[pool];
     std::size_t& first       = cold_next_[pool];
@@ -166,7 +211,7 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
         if (victim.state != State::Held) { continue; }
         ++held;
         if (l == layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) { continue; }
-        if (candidate >= options_.gain_ratio * victim.count + options_.min_gain) { return {l, e}; }
+        if (candidate >= key(i) + (options_.gain_ratio - 1) * std::max(0.F, key(i) - inflation_[pool]) + options_.min_gain) { return {l, e}; }
     }
     return {};
 }
@@ -181,9 +226,9 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const std::uint32_t pool = pools_[layer_of_[i]];
         if (entries_[i].state == State::Held) {
-            victims[pool].emplace_back(entries_[i].count, i);
+            victims[pool].emplace_back(key(i), i);
         } else if (entries_[i].state == State::Out && entries_[i].count >= options_.min_count) {
-            candidates[pool].emplace_back(-entries_[i].count, i);
+            candidates[pool].emplace_back(-key(i), i);
         }
     }
     const auto split = [&](std::size_t i) {
@@ -200,12 +245,13 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
         for (std::size_t c = 0; c < used; ++c) {
             const auto [layer, expert] = split(in[c].second);
             if (c < free_[pool]) {
-                swaps.push_back({layer, expert, 0, -1, entries_[in[c].second].count});
+                swaps.push_back({layer, expert, 0, -1, key(in[c].second) - inflation_[pool]});
                 continue;
             }
             if (next == std::min(out.size(), cap)) { break; }
-            const float gain = entries_[in[c].second].count -
-                               options_.gain_ratio * entries_[out[next].second].count;
+            const float cold = out[next].first;
+            const float gain = -in[c].first - cold -
+                               (options_.gain_ratio - 1) * std::max(0.F, cold - inflation_[pool]);
             if (gain < options_.min_gain) { break; }
             const auto [victim_layer, victim] = split(out[next++].second);
             swaps.push_back({layer, expert, victim_layer, victim, gain});
@@ -222,7 +268,11 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
     if (options_.every != 0 && ++passes_ >= options_.every) {
         passes_ = 0;
         result = round_swaps(options_.swaps);
-        for (auto& entry : entries_) { entry.count *= options_.decay; }
+        for (auto& age : inflation_) age *= options_.decay;
+        for (auto& entry : entries_) {
+            entry.count *= options_.decay;
+            entry.age *= options_.decay;
+        }
     }
     refresh_cold();
     return result;

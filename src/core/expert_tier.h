@@ -45,6 +45,7 @@ struct ExpertTierOptions {
     float min_gain      = 2.0F;
     float min_count     = 2.0F;
     float gain_ratio    = 1.5F;
+    bool cost_aware = false;
 };
 
 class ExpertTier {
@@ -62,6 +63,11 @@ public:
     void route(std::size_t layer, std::span<const std::int32_t> ids);
     void route(std::size_t layer, std::int32_t expert, float pairs);
 
+    enum class Service { Ram, Cpu, File };
+    void observe(Service kind, double microseconds);
+    void backing(std::size_t layer, std::int32_t expert, bool file, bool cpu = false);
+    [[nodiscard]] float ratio(Service kind = Service::File) const;
+    [[nodiscard]] float priority(std::size_t layer, std::int32_t expert) const;
     void set(std::size_t layer, std::int32_t expert, State state);
     [[nodiscard]] State state(std::size_t layer, std::int32_t expert) const;
     [[nodiscard]] float count(std::size_t layer, std::int32_t expert) const;
@@ -109,8 +115,13 @@ public:
 private:
     struct Entry {
         float count = 0;
+        float age = 0;
+        bool file = false, cpu = false;
         State state = State::Out;
     };
+    double ram_us_ = 0, cpu_us_ = 0, file_us_ = 0;
+    std::vector<float> inflation_;
+    float key(std::size_t i, float extra = 0) const;
     void refresh_cold();
     [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
