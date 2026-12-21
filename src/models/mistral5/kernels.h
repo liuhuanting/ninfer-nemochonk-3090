@@ -172,9 +172,10 @@ void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream
 // (projection.cu); out[n][rows], BF16 or FP32.
 struct Projection {
     Matrix weights{};
-    void* out = nullptr;
-    int rows  = 0;
-    bool fp32 = false;
+    void* out  = nullptr;
+    int rows   = 0;
+    bool fp32  = false;
+    bool relu2 = false; // BF16 out only: store relu2() of the rounded product (activate() fused in)
 };
 
 inline constexpr int projection_parts = 6, projection_tokens = 8;

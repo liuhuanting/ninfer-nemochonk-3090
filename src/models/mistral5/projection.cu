@@ -26,6 +26,14 @@ struct Parts {
     int count = 0;
 };
 
+// A product's BF16 store; with relu2 it is relu2() of the rounded value, the shared MLPs'
+// activation (activation.h, not the routed experts' expert_relu2) -- bit for bit the value
+// activate_kernel (kernels.cu) would rewrite the plain store with.
+__device__ __forceinline__ B stored(const Projection& part, float z) {
+    const B v = __float2bfloat16_rn(z);
+    return part.relu2 ? __float2bfloat16_rn(relu2(__bfloat162float(v))) : v;
+}
+
 __device__ __forceinline__ float q6_eval16(const unsigned* w, const unsigned short* sc,
                                            const B* __restrict__ x, int blocks32, int s, int l) {
     const int b32      = s * 16 + (l >> 1);
@@ -203,7 +211,7 @@ __global__ void __launch_bounds__(kFastWarps * 32)
         if (part.fp32) {
             static_cast<float*>(part.out)[row] = z;
         } else {
-            static_cast<B*>(part.out)[row] = __float2bfloat16_rn(z);
+            static_cast<B*>(part.out)[row] = stored(part, z);
         }
     }
 }
@@ -227,7 +235,7 @@ __global__ void __launch_bounds__(kFastWarps * 32)
         if (part.fp32) {
             static_cast<float*>(part.out)[row] = sum;
         } else {
-            static_cast<B*>(part.out)[row] = __float2bfloat16_rn(sum);
+            static_cast<B*>(part.out)[row] = stored(part, sum);
         }
     }
 }
@@ -466,7 +474,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = z;
             } else {
-                static_cast<B*>(part.out)[at] = __float2bfloat16_rn(z);
+                static_cast<B*>(part.out)[at] = stored(part, z);
             }
         }
     }
@@ -541,7 +549,7 @@ __device__ __forceinline__ void verify_row(const Projection& part, int row, int 
         if (lane == 0) {
             const auto at = std::int64_t(t) * part.rows + row;
             if (part.fp32) { static_cast<float*>(part.out)[at] = y; }
-            else { static_cast<B*>(part.out)[at] = __float2bfloat16_rn(y); }
+            else { static_cast<B*>(part.out)[at] = stored(part, y); }
         }
     }
 }

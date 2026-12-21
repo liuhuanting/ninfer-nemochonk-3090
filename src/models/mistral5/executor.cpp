@@ -1330,8 +1330,16 @@ struct Executor::Impl {
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? 12288 : width;
-        linear(l.up, x, tmp, dim, hidden, n);
-        kernels::activate(tmp, n * dim, stream);
+        // A few tokens take project() in linear() anyway: its store applies the shared MLPs'
+        // relu2() to the rounded product itself, bit for bit what activate() would rewrite.
+        // Wider calls keep linear() + activate() (a cuBLAS store has no epilogue to fuse into).
+        if (n <= kernels::projection_tokens) {
+            const kernels::Projection up{l.up, tmp, dim, false, true};
+            kernels::project(&up, 1, x, hidden, n, stream);
+        } else {
+            linear(l.up, x, tmp, dim, hidden, n);
+            kernels::activate(tmp, n * dim, stream);
+        }
         linear(l.down, tmp, y, hidden, dim, n);
     }
 

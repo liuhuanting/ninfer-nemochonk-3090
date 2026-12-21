@@ -695,6 +695,47 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
+// A projection that stores relu2 of its rounded product gives project() then activate() bit
+// for bit, on every epilogue a shared-MLP up projection can take: BF16 words (the 1-token fast
+// kernel, project_rows), 6-bit rows at 3072 columns (the verify kernel) and at 768 (its
+// half-warp kernel), and 8-bit rows at 768.
+void fused_activate() {
+    const auto check = [&](const Matrix& m, int rows, int cols, int n) {
+        Array<B> x(std::size_t(n) * cols), want(std::size_t(n) * rows), got(std::size_t(n) * rows);
+        x.random();
+        const k::Projection plain{m, want.p(), rows, false};
+        k::project(&plain, 1, x.p(), cols, n, nullptr);
+        k::activate(want.p(), n * rows, nullptr);
+        const k::Projection fused{m, got.p(), rows, false, true};
+        k::project(&fused, 1, x.p(), cols, n, nullptr);
+        want.load();
+        got.load();
+        expect(std::memcmp(want.host.data(), got.host.data(), want.device.bytes) == 0,
+               "fused relu2 projection differs from project + activate");
+    };
+    Array<B> words(std::size_t(512) * 3072);
+    words.random(.1f);
+    const Matrix bf16{words.p()};
+    check(bf16, 512, 3072, 1);
+    check(bf16, 512, 3072, 3);
+    const auto coded = [&](int rows, int cols, int bits, Array<B>& src, DeviceBuffer& packed) {
+        src.random(.1f);
+        packed = DeviceBuffer(std::size_t(k::rows_bytes(bits, rows, cols)));
+        k::quantize_rows(src.p(), rows, cols, bits, packed.p, nullptr);
+        Matrix m;
+        m.data   = packed.p;
+        m.scales = static_cast<const std::byte*>(packed.p) + k::rows_scale_offset(bits, rows, cols);
+        m.bits   = bits;
+        m.values = std::int64_t(rows) * cols;
+        return m;
+    };
+    Array<B> src6(std::size_t(512) * 3072), src768(std::size_t(256) * 768);
+    DeviceBuffer packed6, packed768;
+    check(coded(512, 3072, 6, src6, packed6), 512, 3072, 2);
+    check(coded(256, 768, 6, src768, packed768), 256, 768, 1);
+    check(coded(256, 768, 8, src768, packed768), 256, 768, 3);
+}
+
 // combine() with the CPU's rows fused in gives take_rows() then combine() bit for bit, for a
 // call mixing cached, missing and CPU pairs; with the CPU flag down it reads only `products`.
 void combine_cpu_rows() {
@@ -1525,6 +1566,7 @@ int main() {
         }
         routing();
         selection_parity();
+        fused_activate();
         combine_cpu_rows();
         fused_narrow();
         products(1, selected);
