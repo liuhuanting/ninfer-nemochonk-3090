@@ -695,6 +695,49 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
+// combine() with the CPU's rows fused in gives take_rows() then combine() bit for bit, for a
+// call mixing cached, missing and CPU pairs; with the CPU flag down it reads only `products`.
+void combine_cpu_rows() {
+    const int n = 3, pairs = n * selected;
+    Array<B> gpu(pairs * latent), cpu(pairs * latent), merged(pairs * latent), norm(latent);
+    Array<B> want(n * latent), got(n * latent), plain(n * latent);
+    Array<float> w(pairs);
+    Array<int> cached(pairs), missing(pairs), flag(1);
+    gpu.random();
+    cpu.random();
+    norm.random();
+    w.random();
+    merged.host = gpu.host;
+    merged.upload();
+    for (int p = 0; p < pairs; ++p) {
+        cached[p]  = p % 3 == 0 ? p : -1;
+        missing[p] = p % 3 == 1 ? p : -1;
+    }
+    cached.upload();
+    missing.upload();
+    flag[0] = 1;
+    flag.upload();
+    Layer layer{};
+    layer.latent_norm = norm.p();
+    k::take_rows(cpu.p(), merged.p(), cached.p(), missing.p(), flag.p(), n, nullptr);
+    k::combine(layer, merged.p(), w.p(), want.p(), n, nullptr);
+    k::combine(layer, gpu.p(), w.p(), got.p(), n, nullptr, cpu.p(), cached.p(), missing.p(),
+               flag.p());
+    want.load();
+    got.load();
+    expect(std::memcmp(want.host.data(), got.host.data(), want.device.bytes) == 0,
+           "fused take->combine differs from take_rows + combine");
+    flag[0] = 0;
+    flag.upload();
+    k::combine(layer, gpu.p(), w.p(), plain.p(), n, nullptr);
+    k::combine(layer, gpu.p(), w.p(), got.p(), n, nullptr, cpu.p(), cached.p(), missing.p(),
+               flag.p());
+    plain.load();
+    got.load();
+    expect(std::memcmp(plain.host.data(), got.host.data(), plain.device.bytes) == 0,
+           "combine with the CPU flag down differs from plain combine");
+}
+
 // The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
 // a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
 // kernel's FP16 products).
@@ -1423,6 +1466,7 @@ int main() {
         }
         routing();
         selection_parity();
+        combine_cpu_rows();
         products(1, selected);
         products(6, 14);
         products(190, 14);

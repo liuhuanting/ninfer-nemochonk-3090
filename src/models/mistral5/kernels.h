@@ -91,9 +91,12 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 // that there are any (ExpertDelivery::Call).
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
                int n, cudaStream_t stream);
-// The weighted and normalized latent sum of each token's products.
+// The weighted and normalized latent sum of each token's products. With `cpu_flag`, a pair that
+// neither `cached` nor `missing` names takes its row from `cpu_products` in the kernel (the
+// take_rows predicate), so no separate copy into `products` is needed first.
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream);
+             cudaStream_t stream, const B* cpu_products = nullptr, const int* cached = nullptr,
+             const int* missing = nullptr, const int* cpu_flag = nullptr);
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr);

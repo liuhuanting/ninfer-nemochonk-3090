@@ -238,15 +238,22 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     }
 }
 
-__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y) {
+// With `cpu_flag`, a pair neither `cached` nor `missing` names takes its row from `cpu_products`
+// (take_kernel's predicate, experts.cu), so the CPU's rows need no copy into `products` first.
+__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y,
+                               const B* cpu_products, const int* cached, const int* missing,
+                               const int* cpu_flag) {
     int t = blockIdx.x;
     float vals[3], sq = 0.f;
     for (int j = 0; j < 3; ++j) {
         int i   = j * 256 + threadIdx.x;
         float z = 0;
         for (int k = 0; k < selected; ++k) {
-            int pair = t * selected + k;
-            z += weights[pair] * get(products, pair * latent + i);
+            int pair     = t * selected + k;
+            const B* src = (cpu_flag && *cpu_flag && cached[pair] < 0 && missing[pair] < 0)
+                               ? cpu_products
+                               : products;
+            z += weights[pair] * get(src, pair * latent + i);
         }
         vals[j] = z;
         sq += z * z;
@@ -808,8 +815,10 @@ void expert_products(const Layer& l, const void* const* table, int count, const 
 }
 
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream) {
-    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
+             cudaStream_t stream, const B* cpu_products, const int* cached, const int* missing,
+             const int* cpu_flag) {
+    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, cpu_products,
+                                          cached, missing, cpu_flag);
     CUDA_CHECK(cudaGetLastError());
 }
 

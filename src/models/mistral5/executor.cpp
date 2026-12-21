@@ -1327,7 +1327,11 @@ struct Executor::Impl {
     void finish_delivery(const Layer& l, B* sum, B* routed, B* products, int n) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
-        if (call.cpu) {
+        // On one device combine() reads the CPU's rows itself (the take_rows predicate), so the
+        // copy into `products` goes away. With peer ranges the gathered rows must overwrite the
+        // CPU's in `products` first, so the copy stays there.
+        const bool fused_take = call.cpu && ranges.empty();
+        if (call.cpu && !fused_take) {
             kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
                                call.cpu, n, stream);
         }
@@ -1339,7 +1343,13 @@ struct Executor::Impl {
                                      int(ranges[r].first), int(ranges[r].second), n, stream);
             }
         }
-        kernels::combine(l, products, share, sum, n, stream);
+        if (fused_take) {
+            kernels::combine(l, products, share, sum, n, stream,
+                             static_cast<const B*>(call.products), call.cached_ids,
+                             call.missing_ids, call.cpu);
+        } else {
+            kernels::combine(l, products, share, sum, n, stream);
+        }
         linear(l.expand, sum, routed, hidden, latent, n);
     }
 
