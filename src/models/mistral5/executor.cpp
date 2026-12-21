@@ -430,9 +430,9 @@ struct Executor::Impl {
             memory.workspace_bytes += bytes;
         };
         auto reserve_fixed     = [&](FixedWorkspace& block, std::size_t bytes,
-                                 std::size_t baseline) {
+                                 std::size_t baseline, bool lazy) {
             block.reset(bytes, baseline, device.rank(0).device);
-            memory.workspace_bytes += bytes;
+            memory.workspace_bytes += lazy ? block.resident : bytes;
         };
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
@@ -460,7 +460,7 @@ struct Executor::Impl {
         logits.reset(std::size_t(kMaxLogitRows) * vocab * sizeof(B), growing,
                      device.rank(0).device, "logits");
         memory.workspace_bytes += logits.bytes;
-        reserve(position, kSpanChunks * sizeof(int));
+        reserve(position, std::max(kSpanChunks, prompt_span_max_chunks_cap) * sizeof(int));
         reserve(indices, n * selected * sizeof(int));
         reserve(weights, n * selected * sizeof(float));
         // Alias strictly non-overlapping per-phase buffers inside one fixed-VA arena so CUDA
@@ -556,10 +556,18 @@ struct Executor::Impl {
         const std::uint64_t planned_reclaim = prompt_span_reclaim(
             model, options.prefill_chunk, options.max_context, slot, device.rank(0).device);
         span_borrow = growing && planned_reclaim != 0;
+        std::uint32_t target_span_chunks = prompt_span_wide_chunks;
+        if (const char* env = std::getenv("NINFER_MAX_SPAN_CHUNKS")) {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env, &end, 10);
+            if (end != env && parsed >= prompt_span_chunks && parsed <= prompt_span_max_chunks_cap) {
+                target_span_chunks = static_cast<std::uint32_t>(parsed);
+            }
+        }
         span_tokens = span_borrow
                           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                 options.max_context,
-                                prompt_span_chunks * std::uint64_t(options.prefill_chunk)))
+                                std::uint64_t(target_span_chunks) * std::uint64_t(options.prefill_chunk)))
                           : plan_span();
         if (m.coded) {
             const std::int64_t band =
@@ -569,24 +577,32 @@ struct Executor::Impl {
                 std::size_t(std::max(m.coded_values, band)) * sizeof(B);
             const std::size_t full =
                 std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
-            reserve_fixed(words, full, baseline);
+            reserve_fixed(words, full, baseline, span_borrow);
         }
         if (m.rows)
             row_stage = std::make_unique<PinnedHostBuffer>(EmbeddingRows::batch * hidden * 2);
         reserve(tokens, span_tokens * sizeof(int));
         reserve_fixed(streams, span_tokens * span_row,
-                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
-        const std::uint64_t reclaim = streams.reclaimable() + words.reclaimable();
-        if (span_borrow && reclaim != planned_reclaim) {
+                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row,
+                      span_borrow);
+        const std::uint64_t baseline_span_tokens = std::min<std::uint64_t>(
+            options.max_context, std::uint64_t(prompt_span_chunks) * std::uint64_t(options.prefill_chunk));
+        const std::uint64_t baseline_reclaim =
+            streams.borrow_bytes(baseline_span_tokens * span_row) + words.reclaimable();
+        if (span_borrow && baseline_reclaim != planned_reclaim) {
             throw std::logic_error("Mistral 5 Nano: prompt-span reclaim differs from its pinning plan");
         }
         if (span_borrow) {
             words_active = words.baseline;
             std::fprintf(stderr,
-                         "Mistral 5: prompt-span fixed-VA borrow %llu bytes (%.0f MiB; "
-                         "streams %zu, words %zu)\n",
-                         static_cast<unsigned long long>(reclaim), double(reclaim) / 1048576,
-                         streams.reclaimable(), words.reclaimable());
+                         "Mistral 5: prompt-span fixed-VA borrow up to %u tokens (%u chunks; "
+                         "VA tail %.0f MiB: streams %.0f MiB, words %.0f MiB; baseline reclaim %.0f MiB)\n",
+                         span_tokens,
+                         (span_tokens + options.prefill_chunk - 1u) / options.prefill_chunk,
+                         double(streams.reclaimable() + words.reclaimable()) / 1048576.0,
+                         double(streams.reclaimable()) / 1048576.0,
+                         double(words.reclaimable()) / 1048576.0,
+                         double(baseline_reclaim) / 1048576.0);
         } else {
             streams.map_all();
             words.map_all();
@@ -1949,12 +1965,14 @@ struct Executor::Impl {
         } span_guard{this, borrowed};
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
-        std::array<int, kSpanChunks> at{};
-        for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
+        const std::uint32_t step_chunks = std::max<std::uint32_t>(
+            kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
+        std::array<int, prompt_span_max_chunks_cap> at{};
+        for (std::uint32_t i = 0; i < step_chunks; ++i) {
             at[i] = int(seq.position + i * options.prefill_chunk);
         }
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
         const int staged = stage_rows(input);
         if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {

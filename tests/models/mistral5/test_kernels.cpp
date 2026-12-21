@@ -1561,6 +1561,14 @@ void prompt_span_borrow_math() {
            "prompt-span borrow: falls back to 6144-token span under low memory");
     expect(!prompt_span_borrow_fits(72 * mib, locked, locked, 473 * mib, keep, 0),
            "prompt-span borrow: zero headroom and zero loans falls back to single chunk");
+    // Ultra-wide 2-span ~108K (54 chunks = 110,592 tokens, ~3816 MiB streams + 104 MiB words):
+    // fits cleanly in zero-lock (FXS) dynamic slots even at 215K, and falls back under locked floor.
+    const std::uint64_t wide_108k_borrow = 3816 * mib + 104 * mib;
+    expect(prompt_span_borrow_fits(wide_108k_borrow, cache_215k, 0, keep, keep, 0),
+           "prompt-span borrow: 108K 2-span fits in zero-lock dynamic slots at 215K");
+    expect(!prompt_span_borrow_fits(wide_108k_borrow, cache_215k, locked, 513 * mib, keep,
+                                    trail + logits_tail_1),
+           "prompt-span borrow: 108K 2-span respects locked floor and falls back cleanly");
     // Fixed-VA release/reuse: unmapping the tail preserves VA and resident prefix bytes.
     if (ninfer::vmm::granularity(0) != 0) {
         ninfer::GrowableRegion region(16 * mib, {.device = 0});

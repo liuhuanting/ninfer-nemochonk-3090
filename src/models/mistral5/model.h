@@ -72,6 +72,11 @@ struct Model {
 
 bool is_mistral5(const artifact::Reader& reader);
 inline constexpr std::uint32_t prompt_span_chunks = 5;
+// Ultra-wide prompt span target (Rank 2): reserve GrowableRegion VA for up to 54 chunks
+// (110,592 tokens, 2-span ~108K for 215K prompts, 1-span for <=64K; 0 B physical VRAM at rest).
+// Overridable via NINFER_MAX_SPAN_CHUNKS within [prompt_span_chunks, prompt_span_max_chunks_cap].
+inline constexpr std::uint32_t prompt_span_wide_chunks    = 54;
+inline constexpr std::uint32_t prompt_span_max_chunks_cap = 128;
 // Encoded values of one layer, and the physical span tail a five-chunk candidate would lend to
 // the elastic expert cache (0 when the candidate is below the 200 MiB / 60-slot gate).
 std::int64_t decoded_layer_values(const Model& model);
