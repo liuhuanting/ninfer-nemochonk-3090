@@ -344,6 +344,13 @@ struct Executor::Impl {
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     bool span_borrow                           = false;
+    bool prompt_active                         = false;
+    bool span_held                             = false;
+    std::uint32_t held_slot                    = 0;
+    std::uint32_t held_n                       = 0;
+    bool held_words                            = false;
+    std::size_t held_logits_keep               = 0;
+    bool held_trail_idle                       = false;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     LoanableBuffer verification_trail;
@@ -672,6 +679,7 @@ struct Executor::Impl {
     }
 
     ~Impl() {
+        try { release_held_span(); } catch (...) {}
         if (growing) { (void)ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
@@ -756,8 +764,25 @@ struct Executor::Impl {
             const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            if (free < need + keep) {
+                if (span_held) {
+                    const auto memory = delivery->memory();
+                    const std::uint64_t shrinkable =
+                        memory.cache_bytes > memory.locked_bytes
+                            ? memory.cache_bytes - memory.locked_bytes
+                            : 0;
+                    if (need + keep - free > shrinkable) {
+                        release_held_span();
+                        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                    }
+                }
+                if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            }
             while (!apply()) {
+                if (span_held) {
+                    release_held_span();
+                    continue;
+                }
                 if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
                     count_backed();
                     throw DeviceMemoryExhausted(
@@ -830,8 +855,8 @@ struct Executor::Impl {
     // fall short, provably idle fixed-VA tails (verification_trail when no sequence has an
     // uncommitted verification round, and logits past first + rows) are lent for the span and
     // restored in give_back_span() on both success and failure.
-    bool borrow_span(std::uint32_t n, bool with_words, std::uint32_t rows, std::uint32_t first,
-                     bool verifies) {
+    bool borrow_span(std::uint32_t slot, std::uint32_t n, bool with_words, std::uint32_t rows,
+                     std::uint32_t first, bool verifies) {
         if (!span_borrow) { return true; }
         const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
         const std::size_t word_bytes   = with_words ? words.borrow_bytes(words.bytes) : 0;
@@ -839,11 +864,20 @@ struct Executor::Impl {
         const auto memory              = delivery->memory();
         const std::uint64_t keep       = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
         const bool trail_idle          = trail_idle_for_span(verifies);
-        const std::size_t keep_logits  = logits_keep_bytes(rows, first);
-        const std::uint64_t loanable =
-            (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_logits);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        std::size_t keep_logits = logits_keep_bytes(rows, first);
+        if (prompt_active && !verifies && rows == 0 && logits.region) {
+            const std::size_t keep_one = logits_keep_bytes(1, 0);
+            const std::uint64_t loan_one =
+                (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_one);
+            if (prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free, keep,
+                                        loan_one)) {
+                keep_logits = keep_one;
+            }
+        }
+        const std::uint64_t loanable =
+            (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_logits);
         if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free, keep,
                                      loanable)) {
             words_active = words.baseline;
@@ -910,11 +944,27 @@ struct Executor::Impl {
             try { give_back_span(); } catch (...) {}
             throw;
         }
-        words_active = with_words ? words.bytes : words.baseline;
+        words_active     = with_words ? words.bytes : words.baseline;
+        span_held        = true;
+        held_slot        = slot;
+        held_n           = n;
+        held_words       = with_words;
+        held_logits_keep = keep_logits;
+        held_trail_idle  = trail_idle;
         return true;
     }
 
+    void release_held_span() {
+        if (span_held) { give_back_span(); }
+    }
+
     void give_back_span() {
+        span_held        = false;
+        held_slot        = 0;
+        held_n           = 0;
+        held_words       = false;
+        held_logits_keep = 0;
+        held_trail_idle  = false;
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         streams.release();
         words.release();
@@ -1849,28 +1899,40 @@ struct Executor::Impl {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
-        back(seq, seq.position + std::uint32_t(input.size()));
-        const int n = int(input.size());
+        const int n         = int(input.size());
         const bool borrowed = n > int(options.prefill_chunk) && span_borrow;
+        if (!borrowed) { release_held_span(); }
+        back(seq, seq.position + std::uint32_t(input.size()));
         if (borrowed) {
-            const auto [piece, with_words] =
-                span_that_fits(std::uint32_t(n), rows, first, verifies);
-            if (piece < std::uint32_t(n) || !borrow_span(n, with_words, rows, first, verifies)) {
-                const int step_tokens =
-                    int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
-                if (piece < std::uint32_t(n)) {
-                    std::fprintf(stderr,
-                                 "Mistral 5: prompt-span borrow fits %u of %u tokens; running "
-                                 "in spans of %d\n",
-                                 piece, std::uint32_t(n), step_tokens);
+            const bool trail_idle  = trail_idle_for_span(verifies);
+            const std::size_t need_logits = logits_keep_bytes(rows, first);
+            const bool reuse_held =
+                span_held && held_slot == slot && !verifies && std::uint32_t(n) <= held_n &&
+                need_logits <= held_logits_keep && trail_idle == held_trail_idle;
+            if (reuse_held) {
+                words_active = held_words ? words.bytes : words.baseline;
+            } else {
+                release_held_span();
+                const auto [piece, with_words] =
+                    span_that_fits(std::uint32_t(n), rows, first, verifies);
+                if (piece < std::uint32_t(n) ||
+                    !borrow_span(slot, n, with_words, rows, first, verifies)) {
+                    const int step_tokens =
+                        int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
+                    if (piece < std::uint32_t(n)) {
+                        std::fprintf(stderr,
+                                     "Mistral 5: prompt-span borrow fits %u of %u tokens; running "
+                                     "in spans of %d\n",
+                                     piece, std::uint32_t(n), step_tokens);
+                    }
+                    for (int row = 0; row < n; row += step_tokens) {
+                        const int m     = std::min(n - row, step_tokens);
+                        const bool last = row + m == n;
+                        step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
+                             last ? first : 0, verifies);
+                    }
+                    return;
                 }
-                for (int row = 0; row < n; row += step_tokens) {
-                    const int m = std::min(n - row, step_tokens);
-                    const bool last = row + m == n;
-                    step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
-                         last ? first : 0, verifies);
-                }
-                return;
             }
         }
         struct SpanGuard {
@@ -1901,8 +1963,10 @@ struct Executor::Impl {
                 int(seq.position) + n, int(rows), int(first), staged);
         }
         if (borrowed) {
+            const bool keep_span_after =
+                prompt_active && !verifies && rows == 0 && trail_idle_for_span(verifies);
             span_guard.active = false;
-            give_back_span();
+            if (!keep_span_after) { give_back_span(); }
         }
         seq.position += std::uint32_t(input.size());
     }
@@ -2055,6 +2119,9 @@ void Executor::check_experts() const {
 }
 
 void Executor::prompt_phase(bool active) {
+    const bool hold = active && options().sequences == 1 && impl_->ranges.empty();
+    impl_->prompt_active = hold;
+    if (!hold) { impl_->release_held_span(); }
     if (impl_->delivery && options().sequences == 1)
         impl_->delivery->prompt_phase(active);
 }
@@ -2171,6 +2238,7 @@ double Executor::vision_seconds(std::uint32_t slot) const {
 }
 
 void Executor::reset(std::uint32_t slot) {
+    impl_->release_held_span();
     auto& s    = impl_->sequences.at(slot);
     impl_->release(s);
     s.position = 0;
@@ -2244,6 +2312,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
 }
 
 void Executor::decode(Indices slots, Tokens input) {
+    impl_->release_held_span();
     impl_->together(slots, input, std::vector<std::uint32_t>(slots.size(), 1), false);
 }
 
@@ -2256,6 +2325,7 @@ Tensor Executor::logits(std::uint32_t rows) const {
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
+    impl_->release_held_span();
     for (std::size_t i = 0; i < slots.size(); ++i) {
         impl_->propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
                        confidence.data() + i * steps);
@@ -2264,6 +2334,7 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     auto& p = *impl_;
+    p.release_held_span();
     std::size_t rows = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s = p.sequences.at(slots[i]);
@@ -2279,6 +2350,7 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
 
 void Executor::commit(Indices slots, Indices kept) {
     auto& p = *impl_;
+    p.release_held_span();
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s                  = p.sequences.at(slots[i]);
         const auto width         = s.proposed;
@@ -2345,6 +2417,7 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
 }
 
 void Executor::restore(std::uint32_t slot, const Snapshot& at) {
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     impl_->copy(s.checkpoint, s.recurrence);
     s.position = at.position;
@@ -2358,6 +2431,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
                               std::span<std::byte* const> pages, std::size_t page_bytes,
                               std::size_t first) {
     if (first) { throw std::logic_error("A Mistral 5 image starts at its recurrent state"); }
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     auto n  = at ? at->position : s.position;
     impl_->image(s, n, at != nullptr, pages, page_bytes, false);
@@ -2366,6 +2440,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
                           std::size_t page_bytes) {
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     impl_->back(s, at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
