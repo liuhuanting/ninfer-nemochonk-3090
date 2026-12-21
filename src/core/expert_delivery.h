@@ -52,6 +52,8 @@ struct ExpertBlob {
     // The stored size of the `origin` payload in the same sense (0: the origin is raw), so
     // an idle pin exchange can hand an arena expert back to its file source exactly.
     std::uint64_t origin_stored = 0;
+    // rANS wire version when stored_bytes != 0: 0/1 = NMR1 (S<=24), 2 = NMR2 (S<=192).
+    std::uint8_t rans_version = 0;
 };
 struct ExpertAlias {
     std::size_t blob = 0;

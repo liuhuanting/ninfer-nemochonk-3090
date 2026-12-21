@@ -30,4 +30,15 @@ void rans_compress_experts(const artifact::Reader& reader,
                            const std::filesystem::path& cache_dir,
                            std::optional<std::uint64_t> assumed_cache);
 
+// Sidecar-only NMR2 (S=192) attachment for unbacked SSD-only cold experts (never pinned
+// host RAM, never VRAM secondary tier). Encodes only experts absent from both pinned RAM
+// and the assumed VRAM cache under <cache_dir>/<artifact_id>-nmr2/experts.nmr2, verifying
+// memcmp == 0 per blob. Any SHA/size mismatch falls back cleanly to raw .ninfer reads.
+void nmr2_attach_cold_sidecar(const artifact::Reader& reader,
+                              std::vector<ExpertBanks>& banks,
+                              std::vector<std::filesystem::path>& files,
+                              const std::filesystem::path& routing_profile,
+                              const std::filesystem::path& cache_dir,
+                              std::optional<std::uint64_t> assumed_cache);
+
 } // namespace ninfer::models::mistral5

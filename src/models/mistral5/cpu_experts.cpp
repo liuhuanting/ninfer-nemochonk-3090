@@ -35,6 +35,63 @@ void rows(const CpuRowsCall& call, ops::GgufCpuBackend backend);
 // each window's whole rows. No decoded byte ever round-trips through DDR.
 void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
                std::uint32_t stored_bytes, ops::GgufCpuBackend backend) {
+    if (stored_bytes >= 4) {
+        std::uint32_t magic = 0;
+        std::memcpy(&magic, stored, 4);
+        if (magic == kMxfp4RansV2Magic) {
+            struct ScratchV2 {
+                Mxfp4RansTables tables;
+                Mxfp4RansV2Header header{};
+                const std::uint8_t* key = nullptr;
+                std::uint32_t key_bytes = 0;
+                std::vector<std::uint8_t> window =
+                    std::vector<std::uint8_t>(4 * kMxfp4SegmentBytesV2);
+            };
+            thread_local ScratchV2 sc;
+            const auto parsed = mxfp4_rans_v2_header(stored, stored_bytes);
+            if (!parsed) {
+                throw std::runtime_error("Mistral 5 CPU experts: malformed NMR2 blob");
+            }
+            if (sc.key != stored || sc.key_bytes != stored_bytes ||
+                std::memcmp(&sc.header, &*parsed, sizeof *parsed) != 0) {
+                if (!sc.tables.build(*parsed)) {
+                    throw std::runtime_error("Mistral 5 CPU experts: malformed NMR2 blob");
+                }
+                sc.header    = *parsed;
+                sc.key       = stored;
+                sc.key_bytes = stored_bytes;
+            }
+            const std::uint32_t bpr      = std::uint32_t(call.k / 32);
+            const std::uint32_t segments = sc.header.blocks / kMxfp4RestartV2;
+            std::uint8_t* window         = sc.window.data();
+            for (int begin = call.begin; begin < call.end;) {
+                const std::uint32_t seg0 =
+                    std::uint32_t(begin) * bpr / kMxfp4RestartV2;
+                const std::uint32_t count = std::min<std::uint32_t>(4u, segments - seg0);
+                for (std::uint32_t s = 0; s < count; ++s) {
+                    if (!sc.tables.decode_segment(stored, sc.header, seg0 + s,
+                                                  window + std::size_t(s) * kMxfp4SegmentBytesV2)) {
+                        throw std::runtime_error("Mistral 5 CPU experts: malformed NMR2 segment");
+                    }
+                }
+                const std::uint32_t wfirst  = seg0 * kMxfp4RestartV2;
+                const std::uint32_t wblocks = std::min(count * kMxfp4RestartV2,
+                                                       sc.header.blocks - wfirst);
+                int end = std::min(call.end, int((wfirst + wblocks) / bpr));
+                end     = begin + (end - begin) / 8 * 8;
+                if (end == begin) { end = call.end; }
+                CpuRowsCall sub = call;
+                sub.weights = window + (std::uint32_t(begin) * bpr - wfirst) * kMxfp4BlockBytes;
+                sub.begin   = 0;
+                sub.end     = end - begin;
+                sub.pal2_bytes = 0;
+                for (int c = 0; c < call.columns; ++c) { sub.out[c] = call.out[c] + begin; }
+                rows(sub, backend);
+                begin = end;
+            }
+            return;
+        }
+    }
     struct Scratch {
         Mxfp4RansTables tables;
         Mxfp4RansHeader header{};
@@ -43,9 +100,6 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
         std::vector<std::uint8_t> window = std::vector<std::uint8_t>(2 * kMxfp4SegmentBytes);
     };
     thread_local Scratch scratch;
-    // Tables are cached per thread by exact header contents: a stored pointer alone is
-    // not an identity (the delivery reuses its read buffer for different experts), but
-    // pointer + size + a full header compare is.
     const auto parsed = mxfp4_rans_header(stored, stored_bytes);
     if (!parsed) {
         throw std::runtime_error("Mistral 5 CPU experts: malformed NMR1 blob");
@@ -77,11 +131,6 @@ void rows_rans(const CpuRowsCall& call, const std::uint8_t* stored,
         const std::uint32_t window_blocks =
             std::min(kMxfp4Restart * (second ? 2 : 1), header.blocks - window_first);
         const std::uint32_t last_row = (window_first + window_blocks) / blocks_per_row;
-        // The vector activation pass strides eight rows: a window's whole rows must be a
-        // multiple of eight, or its last store runs past the output. Task bounds are
-        // 16-row aligned and the totals (768, 4096) are eight-row aligned, so the final
-        // window needs no rounding; intermediate ones round down (a window always holds
-        // at least 32 whole rows past begin, so this never stalls).
         int end = std::min(call.end, int(last_row));
         end = begin + (end - begin) / 8 * 8;
         if (end == begin) { end = call.end; }

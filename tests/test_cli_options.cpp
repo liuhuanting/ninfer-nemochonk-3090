@@ -376,6 +376,7 @@ int run_tests() {
             "--expert-residency", "host", "--expert-dma-share", share,
             "--expert-cpu-threads", "8", "--expert-cache-adaptive", "--expert-direct-io",
             "--expert-pal2", "--expert-rans", "--expert-rans-cache", "/tmp/rans-cache",
+            "--expert-nmr2-cache", "/tmp/nmr2-cache",
             "--route-trace", "trace.bin",
             "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json"});
         failures += check(hybrid.hybrid_experts.dma_share == std::stof(share) &&
@@ -384,6 +385,7 @@ int run_tests() {
             hybrid.hybrid_experts.expert_pal2 &&
             hybrid.hybrid_experts.expert_rans &&
             hybrid.hybrid_experts.rans_cache == "/tmp/rans-cache" &&
+            hybrid.hybrid_experts.nmr2_cache == "/tmp/nmr2-cache" &&
             hybrid.hybrid_experts.cpu_threads == 8 && hybrid.hybrid_experts.adaptive_cache &&
             hybrid.hybrid_experts.routing_profile == "routes.json" &&
             hybrid.hybrid_experts.record_profile == "recorded.json",

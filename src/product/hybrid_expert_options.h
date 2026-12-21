@@ -52,6 +52,8 @@ inline constexpr const char* kHybridExpertHelp =
     "                                budget, so more experts stay off the NVMe\n"
     "  --expert-rans-cache DIR      directory for the per-artifact compressed sidecar\n"
     "                                built on first use (needs --expert-rans)\n"
+    "  --expert-nmr2-cache DIR      Mistral 5 cold-tail NMR2 (S=192) sidecar directory\n"
+    "                                for SSD-only cold misses only (never hot RAM/VRAM)\n"
     "  --expert-direct auto|on|off   disk experts on Linux: the NVMe drive writes experts\n"
     "                                straight into device memory through the kernel modules\n"
     "                                in kernel/ninfer-direct (auto, the default: when they are\n"
@@ -169,6 +171,10 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument("--expert-rans-cache takes a directory"); }
         out.rans_cache = path;
+    } else if (option == "--expert-nmr2-cache") {
+        const std::string path(value());
+        if (path.empty()) { throw std::invalid_argument("--expert-nmr2-cache takes a directory"); }
+        out.nmr2_cache = path;
     } else if (option == "--expert-direct-io") {
         out.expert_direct_io = true;
     } else if (option == "--expert-direct") {

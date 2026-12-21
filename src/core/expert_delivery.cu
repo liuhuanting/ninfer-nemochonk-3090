@@ -387,6 +387,7 @@ struct ExpertDelivery::Impl {
         std::uint64_t bytes = 0;
         std::uint64_t stored = 0; // NMR1/NMR2 stored bytes of `bytes` raw bytes; 0: verbatim
         std::uint64_t pal2 = 0;   // PAL2-bitmap stored bytes (inline decode); 0: not PAL2
+        std::uint8_t rans_version = 0;
         std::uint64_t tail = 0;   // the blob's zero tail, for the decoder's guard
         // The compressed tier's key for this blob (~0: none), and the tier run holding its
         // stored bytes when a flush can decode from there instead of staging (~0: miss).
@@ -662,8 +663,10 @@ struct ExpertDelivery::Impl {
                         throw std::invalid_argument("expert delivery: blob cannot be both rANS and PAL2");
                     }
                     if (blob.stored_bytes && (blob.stored_bytes >= blob.bytes ||
-                                              !mxfp4_rans_codable(blob.bytes))) {
-                        throw std::invalid_argument("expert delivery: bad NMR1 stored size");
+                                              !(blob.rans_version == 2
+                                                    ? mxfp4_rans_v2_codable(blob.bytes)
+                                                    : mxfp4_rans_codable(blob.bytes)))) {
+                        throw std::invalid_argument("expert delivery: bad rANS stored size");
                     }
                     if (blob.pal2_bytes && (blob.pal2_bytes >= blob.bytes ||
                                             !mxfp4_pal2_codable(blob.bytes))) {
@@ -1570,6 +1573,7 @@ struct ExpertDelivery::Impl {
         piece.bytes = blob.bytes;
         piece.stored = blob.stored_bytes;
         piece.pal2 = blob.pal2_bytes;
+        piece.rans_version = blob.rans_version;
         piece.tail = blob.zero_tail;
         piece.tier_key = tier_key;
         if (blob.stored_bytes && tier_key != ~0ULL && rans_tier.growable) {
@@ -1794,9 +1798,29 @@ struct ExpertDelivery::Impl {
         transfer(stream, stage.descriptors[u].p, stage.host_jobs[u]->data(),
                  jobs.size() * sizeof(Mxfp4RansJob), cudaMemcpyHostToDevice);
         launch(stream);
-        mxfp4_rans_decode_gpu(static_cast<const Mxfp4RansJob*>(stage.descriptors[u].p),
-                              std::uint32_t(jobs.size()), max_segments,
-                              rans_error_device, stream);
+        bool any_v1 = false, any_v2 = false;
+        for (const auto& j : jobs) {
+            if (j.reserved == 2) { any_v2 = true; } else { any_v1 = true; }
+        }
+        const auto* base_dev = static_cast<const Mxfp4RansJob*>(stage.descriptors[u].p);
+        if (any_v2 && !any_v1) {
+            mxfp4_rans_v2_decode_gpu(base_dev, std::uint32_t(jobs.size()), max_segments,
+                                     rans_error_device, stream);
+        } else if (any_v1 && !any_v2) {
+            mxfp4_rans_decode_gpu(base_dev, std::uint32_t(jobs.size()), max_segments,
+                                  rans_error_device, stream);
+        } else {
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                const auto segs = std::uint32_t(
+                    jobs[i].raw_bytes /
+                    (jobs[i].reserved == 2 ? kMxfp4SegmentBytesV2 : kMxfp4SegmentBytes));
+                if (jobs[i].reserved == 2) {
+                    mxfp4_rans_v2_decode_gpu(base_dev + i, 1, segs, rans_error_device, stream);
+                } else {
+                    mxfp4_rans_decode_gpu(base_dev + i, 1, segs, rans_error_device, stream);
+                }
+            }
+        }
         record(stage.uploaded[u], stream);
     }
 
@@ -1875,17 +1899,18 @@ struct ExpertDelivery::Impl {
                 }
             }
         }
+        const std::uint32_t segs = std::uint32_t(
+            piece.bytes / (piece.rans_version == 2 ? kMxfp4SegmentBytesV2 : kMxfp4SegmentBytes));
         if (piece.pinned) {
             stage.pending.push_back({at, piece.target, std::uint32_t(piece.stored),
-                                     std::uint32_t(piece.bytes), std::uint32_t(piece.tail), 0});
-            stage.max_segments = std::max(
-                stage.max_segments, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+                                     std::uint32_t(piece.bytes), std::uint32_t(piece.tail),
+                                     piece.rans_version});
+            stage.max_segments = std::max(stage.max_segments, segs);
         } else {
             stage.pending_file.push_back({at, piece.target, std::uint32_t(piece.stored),
                                           std::uint32_t(piece.bytes),
-                                          std::uint32_t(piece.tail), 0});
-            stage.max_segments_file = std::max(
-                stage.max_segments_file, std::uint32_t(piece.bytes / kMxfp4SegmentBytes));
+                                          std::uint32_t(piece.tail), piece.rans_version});
+            stage.max_segments_file = std::max(stage.max_segments_file, segs);
         }
         stage.cursor += room;
         if (piece.tier_key != ~0ULL) {
@@ -2119,13 +2144,15 @@ struct ExpertDelivery::Impl {
                             if (stage.pending.size() == kRansJobs) {
                                 launch_decode(rounds, stage);
                             }
+                            const std::uint32_t segs = std::uint32_t(
+                                blob.bytes / (blob.rans_version == 2 ? kMxfp4SegmentBytesV2
+                                                                    : kMxfp4SegmentBytes));
                             stage.pending.push_back(
                                 {static_cast<const std::byte*>(rans_tier.p) + it->second.offset,
                                  target, std::uint32_t(blob.stored_bytes),
-                                 std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail), 0});
-                            stage.max_segments = std::max(
-                                stage.max_segments,
-                                std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                                 std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail),
+                                 blob.rans_version});
+                            stage.max_segments = std::max(stage.max_segments, segs);
                             auto& written = slots[std::size_t(d.slot)].written[b];
                             if (written > blob.bytes) {
                                 zero(rounds, target + blob.bytes, written - blob.bytes);
@@ -2164,20 +2191,21 @@ struct ExpertDelivery::Impl {
                         staged += blob.stored_bytes;
                         delta.read_bytes += blob.stored_bytes;
                     }
+                    const std::uint32_t segs = std::uint32_t(
+                        blob.bytes /
+                        (blob.rans_version == 2 ? kMxfp4SegmentBytesV2 : kMxfp4SegmentBytes));
                     if (blob.pinned) {
                         stage.pending.push_back({at, target, std::uint32_t(blob.stored_bytes),
                                                  std::uint32_t(blob.bytes),
-                                                 std::uint32_t(blob.zero_tail), 0});
-                        stage.max_segments = std::max(
-                            stage.max_segments,
-                            std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                                                 std::uint32_t(blob.zero_tail),
+                                                 blob.rans_version});
+                        stage.max_segments = std::max(stage.max_segments, segs);
                     } else {
                         stage.pending_file.push_back(
                             {at, target, std::uint32_t(blob.stored_bytes),
-                             std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail), 0});
-                        stage.max_segments_file = std::max(
-                            stage.max_segments_file,
-                            std::uint32_t(blob.bytes / kMxfp4SegmentBytes));
+                             std::uint32_t(blob.bytes), std::uint32_t(blob.zero_tail),
+                             blob.rans_version});
+                        stage.max_segments_file = std::max(stage.max_segments_file, segs);
                     }
                     stage.cursor += need;
                     tier_retain(stage, key, at, blob.stored_bytes, !blob.pinned);
@@ -3340,7 +3368,7 @@ std::size_t ExpertDelivery::idle_rebalance() {
             const auto& blobs = layer.source.experts[e];
             if (p.tier->state(l, int(e)) == ExpertTier::State::Pending) {
                 if (std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
-                        return !b.pinned && !b.extents.empty();
+                        return !b.pinned && !b.extents.empty() && b.rans_version != 2;
                     })) cold.emplace_back(recent, l, int(e));
             } else if (recent >= 4 &&
                        std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
@@ -3348,7 +3376,7 @@ std::size_t ExpertDelivery::idle_rebalance() {
                        })) hot.emplace_back(-recent, l, int(e));
             else if (recent >= 4 &&
                      std::all_of(blobs.begin(), blobs.end(), [](const auto& b) {
-                         return b.stored_bytes && b.pinned;
+                         return b.stored_bytes && b.pinned && b.rans_version != 2;
                      })) hot_rans.emplace_back(-recent, l, int(e));
         }
     }

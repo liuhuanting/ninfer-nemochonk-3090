@@ -209,7 +209,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             bool host_embedding, std::uint32_t lookup_tokens,
                             bool expert_rans, const std::filesystem::path& rans_cache,
                             DeviceContext& device, const StartupObserver* observer,
-                            bool expert_pal2) {
+                            bool expert_pal2,
+                            const std::filesystem::path& nmr2_cache) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -639,6 +640,11 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     if (expert_rans && placement == ExpertResidency::Host && !out.banks.empty()) {
         rans_compress_experts(reader, out.backing, out.banks, out.files, routing_profile,
                               rans_cache, pinning_assumed);
+    }
+    if (!nmr2_cache.empty() && !expert_rans && placement == ExpertResidency::Host &&
+        !out.banks.empty()) {
+        nmr2_attach_cold_sidecar(reader, out.banks, out.files, routing_profile,
+                                 nmr2_cache, pinning_assumed);
     }
 #if defined(__linux__)
     ::malloc_trim(0);

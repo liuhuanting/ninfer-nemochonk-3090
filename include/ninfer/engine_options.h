@@ -536,6 +536,8 @@ struct HybridExpertOptions {
     // identity), built on first use: restarts then skip encoding and cold misses read
     // compressed blobs from it. Empty: encode in memory at every load.
     std::filesystem::path rans_cache;
+    // Sidecar-only NMR2 (S=192) directory for unbacked SSD-only cold experts (never hot RAM/VRAM).
+    std::filesystem::path nmr2_cache;
     std::filesystem::path route_trace;
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
