@@ -120,105 +120,62 @@ void pal2_compact_experts(const artifact::Reader& reader,
     };
 
     if (fxs_pool != nullptr) {
-        // FXS fixed-size two-class host swap slot pool carved in-place from the pinned regions.
-        // Every slot packs blob 0 at +0 and blob 1 at +align256(len0), matching FXS VRAM slots
-        // so full-duplex H2D and D2H swaps transfer one contiguous range per expert.
-        const std::uint32_t large_bytes  = std::uint32_t(CompressedArena::round(raw_bytes) * 2ULL);
+        // FXS fixed-size two-class per-blob host swap slot pool carved 100% in-place from the
+        // existing pinned host regions (zero extra heap RAM). Every blob slot has capacity <=
+        // raw_bytes, so linear in-place compaction inside each region never overlaps unread data.
+        const std::uint32_t large_bytes  = std::uint32_t(CompressedArena::round(raw_bytes));
         const std::uint32_t normal_bytes = std::min<std::uint32_t>(
             large_bytes,
-            use_pal1 ? 3223552u : 3252224u); // 3.074 MiB (>p99 PAL1) / 3.102 MiB (PAL2)
+            use_pal1 ? 1611776u : 1626112u); // 1.537 MiB (100% w2 + >93% w1) / 1.551 MiB (PAL2)
         fxs_pool->normal_bytes = normal_bytes;
         fxs_pool->large_bytes  = large_bytes;
         fxs_pool->slots.clear();
         fxs_pool->free_slots[0].clear();
         fxs_pool->free_slots[1].clear();
 
-        struct PinnedExpert {
+        struct PinnedBlob {
             std::uint32_t layer;
             std::uint32_t expert;
-            std::byte* first_addr;
-            std::byte* second_addr;
+            std::uint8_t blob_idx;
+            ExpertBlob* blob;
         };
         struct Region {
             std::uintptr_t key;
-            std::vector<ExpertBlob*> blobs;
-            std::vector<PinnedExpert> experts;
+            std::vector<PinnedBlob> items;
             std::byte* first = nullptr;
             std::byte* end   = nullptr;
         };
         std::map<std::uintptr_t, Region> regions;
-        struct SplitSaved {
-            std::uint32_t layer;
-            std::uint32_t expert;
-            std::vector<std::uint8_t> raw[2];
-        };
-        std::vector<SplitSaved> split_saved;
-
         for (std::uint32_t l = 0; l < banks.size(); ++l) {
             auto& exps = banks[l].delivery.experts;
             for (std::uint32_t e = 0; e < exps.size(); ++e) {
-                auto& b0 = exps[e][0];
-                auto& b1 = exps[e][1];
-                if (!b0.pinned && !b1.pinned) { continue; }
-                if (b0.pinned && b1.pinned && b0.pinned_region == b1.pinned_region &&
-                    b0.stored_bytes == 0 && b1.stored_bytes == 0) {
-                    auto& reg = regions[b0.pinned_region];
-                    reg.key   = b0.pinned_region;
-                    reg.blobs.push_back(&b0);
-                    reg.blobs.push_back(&b1);
-                    auto* p0 = const_cast<std::byte*>(static_cast<const std::byte*>(b0.pinned));
-                    auto* p1 = const_cast<std::byte*>(static_cast<const std::byte*>(b1.pinned));
-                    reg.experts.push_back({l, e, std::min(p0, p1), std::max(p0, p1)});
-                } else {
-                    // Rare expert straddling a pinned region boundary (or half-pinned):
-                    // save raw bytes before compaction and re-place in Phase 2.
-                    if (b0.pinned) {
-                        auto& reg = regions[b0.pinned_region];
-                        reg.key   = b0.pinned_region;
-                        reg.blobs.push_back(&b0);
+                for (std::uint8_t b = 0; b < exps[e].size(); ++b) {
+                    auto& blob = exps[e][b];
+                    if (!blob.pinned || blob.stored_bytes != 0 || blob.pal2_bytes != 0) {
+                        continue;
                     }
-                    if (b1.pinned) {
-                        auto& reg = regions[b1.pinned_region];
-                        reg.key   = b1.pinned_region;
-                        reg.blobs.push_back(&b1);
-                    }
-                    SplitSaved sv{l, e, {{}, {}}};
-                    if (b0.pinned && b1.pinned) {
-                        sv.raw[0].resize(raw_bytes);
-                        sv.raw[1].resize(raw_bytes);
-                        std::memcpy(sv.raw[0].data(), b0.pinned, raw_bytes);
-                        std::memcpy(sv.raw[1].data(), b1.pinned, raw_bytes);
-                        split_saved.push_back(std::move(sv));
-                    }
-                    for (auto* bp : {&b0, &b1}) {
-                        if (bp->pinned) {
-                            bp->extents       = bp->origin;
-                            bp->pinned        = nullptr;
-                            bp->pinned_device = nullptr;
-                            bp->pinned_region = 0;
-                            bp->pal2_bytes    = 0;
-                        }
-                    }
+                    auto& reg = regions[blob.pinned_region];
+                    reg.key   = blob.pinned_region;
+                    reg.items.push_back({l, e, b, &blob});
                 }
             }
         }
         if (regions.empty()) { return; }
         for (auto& [key, reg] : regions) {
-            std::sort(reg.blobs.begin(), reg.blobs.end(),
-                      [](const ExpertBlob* a, const ExpertBlob* b) { return a->pinned < b->pinned; });
-            reg.first = const_cast<std::byte*>(static_cast<const std::byte*>(reg.blobs.front()->pinned));
-            reg.end   = reg.first;
-            for (const ExpertBlob* blob : reg.blobs) {
-                auto* at = const_cast<std::byte*>(static_cast<const std::byte*>(blob->pinned));
+            std::sort(reg.items.begin(), reg.items.end(),
+                      [](const PinnedBlob& a, const PinnedBlob& b) {
+                          return a.blob->pinned < b.blob->pinned;
+                      });
+            reg.first = const_cast<std::byte*>(
+                static_cast<const std::byte*>(reg.items.front().blob->pinned));
+            reg.end = reg.first;
+            for (const auto& item : reg.items) {
+                auto* at = const_cast<std::byte*>(static_cast<const std::byte*>(item.blob->pinned));
                 if (at < reg.end || at - reg.end > (1 << 20)) {
                     throw std::runtime_error("FXS: pinned host layout is not contiguous");
                 }
-                reg.end = at + blob->bytes;
+                reg.end = at + item.blob->bytes;
             }
-            std::sort(reg.experts.begin(), reg.experts.end(),
-                      [](const PinnedExpert& a, const PinnedExpert& b) {
-                          return a.first_addr < b.first_addr;
-                      });
         }
 
         std::vector<std::uint8_t> wire0(std::max(mxfp4_pal2_max_bytes(raw_bytes),
@@ -236,44 +193,38 @@ void pal2_compact_experts(const artifact::Reader& reader,
         };
         std::vector<Tail> tails;
 
-        // Phase 1: compact already-pinned pairs in-place into fixed-size FxsHostSlots.
+        // Phase 1: compact every already-pinned blob strictly in-place into fixed-size FxsHostSlots.
         for (auto& [key, reg] : regions) {
             std::byte* cursor = reg.first;
-            for (const auto& pe : reg.experts) {
-                auto& blobs = banks[pe.layer].delivery.experts[pe.expert];
-                const auto* src0 = static_cast<const std::uint8_t*>(blobs[0].pinned);
-                const auto* src1 = static_cast<const std::uint8_t*>(blobs[1].pinned);
-                bool raw0 = false, raw1 = false;
-                const std::uint32_t enc0 =
-                    encode_blob(src0, wire0.data(), raw0, raw_fallback, invalid_fallback);
-                const std::uint32_t enc1 =
-                    encode_blob(src1, wire1.data(), raw1, raw_fallback, invalid_fallback);
-                const std::uint32_t len0 = raw0 ? raw_bytes : enc0;
-                const std::uint32_t len1 = raw1 ? raw_bytes : enc1;
-                const std::uint32_t off1 = std::uint32_t(CompressedArena::round(len0));
-                const std::uint32_t need = off1 + len1;
-                const std::uint8_t cls   = (need <= normal_bytes) ? 0u : 1u;
-                const std::uint32_t cap  = (cls == 0u) ? normal_bytes : large_bytes;
-                if (raw0) { std::memcpy(raw_tmp[0].data(), src0, raw_bytes); }
-                if (raw1) { std::memcpy(raw_tmp[1].data(), src1, raw_bytes); }
+            for (const auto& item : reg.items) {
+                ExpertBlob* blob = item.blob;
+                const auto* src  = static_cast<const std::uint8_t*>(blob->pinned);
+                bool keep_raw    = false;
+                const std::uint32_t enc =
+                    encode_blob(src, wire0.data(), keep_raw, raw_fallback, invalid_fallback);
+                const std::uint32_t len = keep_raw ? raw_bytes : enc;
+                const std::uint8_t cls  = (len <= normal_bytes) ? 0u : 1u;
+                const std::uint32_t cap = (cls == 0u) ? normal_bytes : large_bytes;
                 if (cursor + cap > reg.end) {
-                    throw std::runtime_error("FXS: in-place slot compaction overflowed region");
+                    throw std::runtime_error("FXS: in-place blob slot compaction overflowed region");
                 }
-                std::memcpy(cursor, raw0 ? raw_tmp[0].data() : wire0.data(), len0);
-                std::memcpy(cursor + off1, raw1 ? raw_tmp[1].data() : wire1.data(), len1);
-                blobs[0].pinned        = cursor;
-                blobs[0].pinned_device = backing.pinned_device_alias(cursor, len0);
-                blobs[0].pinned_region = key;
-                blobs[0].pal2_bytes    = raw0 ? 0 : len0;
-                blobs[1].pinned        = cursor + off1;
-                blobs[1].pinned_device = backing.pinned_device_alias(cursor + off1, len1);
-                blobs[1].pinned_region = key;
-                blobs[1].pal2_bytes    = raw1 ? 0 : len1;
+                if (keep_raw) {
+                    if (cursor != reinterpret_cast<std::byte*>(const_cast<std::uint8_t*>(src))) {
+                        std::memmove(cursor, src, raw_bytes);
+                    }
+                } else {
+                    std::memcpy(cursor, wire0.data(), len);
+                }
+                blob->pinned        = cursor;
+                blob->pinned_device = backing.pinned_device_alias(cursor, len);
+                blob->pinned_region = key;
+                blob->pal2_bytes    = keep_raw ? 0 : len;
                 fxs_pool->slots.push_back(FxsHostSlot{
                     cursor, backing.pinned_device_alias(cursor, cap), key, cap, cls,
-                    std::int32_t(pe.layer), std::int32_t(pe.expert)});
-                raw_total += 2ULL * raw_bytes;
-                stored_total += std::uint64_t(len0) + len1;
+                    std::int32_t(item.layer), std::int32_t(item.expert),
+                    std::int8_t(item.blob_idx)});
+                raw_total += raw_bytes;
+                stored_total += len;
                 cursor += cap;
             }
             if (reg.end > cursor) {
@@ -281,7 +232,24 @@ void pal2_compact_experts(const artifact::Reader& reader,
             }
         }
 
-        // Helper to carve one slot of size `cap` from the freed tails.
+        // Release any half-pinned boundary expert (only 1 of 2 blobs pinned) into free_slots so
+        // every expert starts either completely in Host RAM or completely unpinned for VRAM.
+        for (std::size_t idx = 0; idx < fxs_pool->slots.size(); ++idx) {
+            auto& hs = fxs_pool->slots[idx];
+            if (hs.layer < 0 || hs.expert < 0) { continue; }
+            auto& blobs = banks[std::size_t(hs.layer)].delivery.experts[std::size_t(hs.expert)];
+            if (blobs[0].pinned && blobs[1].pinned) { continue; }
+            auto& b = blobs[std::size_t(hs.blob)];
+            b.extents       = b.origin;
+            b.pinned        = nullptr;
+            b.pinned_device = nullptr;
+            b.pinned_region = 0;
+            b.pal2_bytes    = 0;
+            hs.layer = hs.expert = -1;
+            hs.blob = -1;
+            fxs_pool->free_slots[hs.size_class].push_back(std::int32_t(idx));
+        }
+
         const auto alloc_tail = [&](std::uint32_t cap) -> std::pair<std::byte*, std::uintptr_t> {
             for (auto& t : tails) {
                 if (t.left >= cap) {
@@ -294,16 +262,16 @@ void pal2_compact_experts(const artifact::Reader& reader,
             return {nullptr, 0};
         };
 
-        // Reserve free swap slots first so full-duplex H2D+D2H swaps always have disjoint targets
-        // (16 Normal + 32 Large cover concurrent misses and large-expert rotation).
-        constexpr std::size_t kReserveLarge  = 32;
-        constexpr std::size_t kReserveNormal = 16;
+        // Reserve free blob swap slots so full-duplex H2D+D2H swaps always have disjoint targets
+        // (32 Normal + 64 Large blob slots cover concurrent misses and large-w1 rotation).
+        constexpr std::size_t kReserveLarge  = 64;
+        constexpr std::size_t kReserveNormal = 32;
         for (std::size_t i = 0; i < kReserveLarge; ++i) {
             const auto [at, rk] = alloc_tail(large_bytes);
             if (!at) { break; }
             const auto idx = std::int32_t(fxs_pool->slots.size());
             fxs_pool->slots.push_back(FxsHostSlot{
-                at, backing.pinned_device_alias(at, large_bytes), rk, large_bytes, 1u, -1, -1});
+                at, backing.pinned_device_alias(at, large_bytes), rk, large_bytes, 1u, -1, -1, -1});
             fxs_pool->free_slots[1].push_back(idx);
         }
         for (std::size_t i = 0; i < kReserveNormal; ++i) {
@@ -311,11 +279,11 @@ void pal2_compact_experts(const artifact::Reader& reader,
             if (!at) { break; }
             const auto idx = std::int32_t(fxs_pool->slots.size());
             fxs_pool->slots.push_back(FxsHostSlot{
-                at, backing.pinned_device_alias(at, normal_bytes), rk, normal_bytes, 0u, -1, -1});
+                at, backing.pinned_device_alias(at, normal_bytes), rk, normal_bytes, 0u, -1, -1, -1});
             fxs_pool->free_slots[0].push_back(idx);
         }
 
-        // Phase 2: refill remaining tail space with split experts + next experts in pinning order.
+        // Phase 2: refill remaining tail space with complete expert pairs in pinning order.
         std::vector<int> fds;
         for (const auto& file : files) { fds.push_back(::open(file.c_str(), O_RDONLY | O_CLOEXEC)); }
         const auto close_fds = [&] {
@@ -323,52 +291,6 @@ void pal2_compact_experts(const artifact::Reader& reader,
                 if (fd >= 0) { ::close(fd); }
             }
         };
-
-        const auto place_expert = [&](std::uint32_t l, std::uint32_t e,
-                                      const std::uint8_t* r0, const std::uint8_t* r1) -> bool {
-            bool raw0 = false, raw1 = false;
-            const std::uint32_t enc0 =
-                encode_blob(r0, wire0.data(), raw0, raw_fallback, invalid_fallback);
-            const std::uint32_t enc1 =
-                encode_blob(r1, wire1.data(), raw1, raw_fallback, invalid_fallback);
-            const std::uint32_t len0 = raw0 ? raw_bytes : enc0;
-            const std::uint32_t len1 = raw1 ? raw_bytes : enc1;
-            const std::uint32_t off1 = std::uint32_t(CompressedArena::round(len0));
-            const std::uint32_t need = off1 + len1;
-            const std::uint8_t cls   = (need <= normal_bytes) ? 0u : 1u;
-            const std::uint32_t cap  = (cls == 0u) ? normal_bytes : large_bytes;
-            const auto [at, rk]      = alloc_tail(cap);
-            if (!at) { return false; }
-            std::memcpy(at, raw0 ? r0 : wire0.data(), len0);
-            std::memcpy(at + off1, raw1 ? r1 : wire1.data(), len1);
-            auto& blobs            = banks[l].delivery.experts[e];
-            blobs[0].origin        = blobs[0].extents.empty() ? blobs[0].origin : blobs[0].extents;
-            blobs[0].origin_stored = 0;
-            blobs[0].extents.clear();
-            blobs[0].pinned        = at;
-            blobs[0].pinned_device = backing.pinned_device_alias(at, len0);
-            blobs[0].pinned_region = rk;
-            blobs[0].pal2_bytes    = raw0 ? 0 : len0;
-            blobs[1].origin        = blobs[1].extents.empty() ? blobs[1].origin : blobs[1].extents;
-            blobs[1].origin_stored = 0;
-            blobs[1].extents.clear();
-            blobs[1].pinned        = at + off1;
-            blobs[1].pinned_device = backing.pinned_device_alias(at + off1, len1);
-            blobs[1].pinned_region = rk;
-            blobs[1].pal2_bytes    = raw1 ? 0 : len1;
-            fxs_pool->slots.push_back(FxsHostSlot{
-                at, backing.pinned_device_alias(at, cap), rk, cap, cls,
-                std::int32_t(l), std::int32_t(e)});
-            raw_total += 2ULL * raw_bytes;
-            stored_total += std::uint64_t(len0) + len1;
-            return true;
-        };
-
-        for (const auto& sv : split_saved) {
-            if (place_expert(sv.layer, sv.expert, sv.raw[0].data(), sv.raw[1].data())) {
-                ++filled_experts;
-            }
-        }
 
         std::vector<std::pair<std::uint32_t, std::uint32_t>> order;
         {
@@ -400,26 +322,71 @@ void pal2_compact_experts(const artifact::Reader& reader,
             auto& blobs = banks[bank].delivery.experts[expert];
             if (blobs[0].pinned || blobs[1].pinned) { continue; }
             if (blobs[0].stored_bytes != 0 || blobs[1].stored_bytes != 0) { continue; }
-            bool any_room = false;
-            for (const auto& t : tails) {
-                if (t.left >= normal_bytes) { any_room = true; break; }
-            }
-            if (!any_room) { break; }
+            // Quick check that at least 2 normal blob slots fit across tails before reading disk.
+            std::size_t possible = 0;
+            for (const auto& t : tails) { possible += std::size_t(t.left / normal_bytes); }
+            if (possible < 2) { break; }
             read_raw(blobs[0], fds, raw_tmp[0].data());
             read_raw(blobs[1], fds, raw_tmp[1].data());
-            if (place_expert(bank, expert, raw_tmp[0].data(), raw_tmp[1].data())) {
-                ++filled_experts;
+            bool raw_use[2]{};
+            std::uint32_t len[2]{}, cap[2]{};
+            std::uint8_t cls[2]{};
+            const std::uint8_t* src_ptr[2]{};
+            for (std::size_t b = 0; b < 2; ++b) {
+                auto& wire = (b == 0) ? wire0 : wire1;
+                const std::uint32_t enc =
+                    encode_blob(raw_tmp[b].data(), wire.data(), raw_use[b], raw_fallback,
+                                invalid_fallback);
+                len[b]     = raw_use[b] ? raw_bytes : enc;
+                cls[b]     = (len[b] <= normal_bytes) ? 0u : 1u;
+                cap[b]     = (cls[b] == 0u) ? normal_bytes : large_bytes;
+                src_ptr[b] = raw_use[b] ? raw_tmp[b].data() : wire.data();
             }
+            // Find tails for both blobs before committing either allocation.
+            Tail* chosen[2]{nullptr, nullptr};
+            for (auto& t : tails) {
+                if (!chosen[0] && t.left >= cap[0]) {
+                    chosen[0] = &t;
+                    if (t.left - cap[0] >= cap[1]) {
+                        chosen[1] = &t;
+                        break;
+                    }
+                } else if (!chosen[1] && t.left >= cap[1]) {
+                    chosen[1] = &t;
+                }
+            }
+            if (!chosen[0] || !chosen[1]) { continue; }
+            for (std::size_t b = 0; b < 2; ++b) {
+                std::byte* at         = chosen[b]->at;
+                const std::uintptr_t rk = chosen[b]->region;
+                chosen[b]->at += cap[b];
+                chosen[b]->left -= cap[b];
+                std::memcpy(at, src_ptr[b], len[b]);
+                auto& blob         = blobs[b];
+                blob.origin        = blob.extents.empty() ? blob.origin : blob.extents;
+                blob.origin_stored = 0;
+                blob.extents.clear();
+                blob.pinned        = at;
+                blob.pinned_device = backing.pinned_device_alias(at, len[b]);
+                blob.pinned_region = rk;
+                blob.pal2_bytes    = raw_use[b] ? 0 : len[b];
+                fxs_pool->slots.push_back(FxsHostSlot{
+                    at, backing.pinned_device_alias(at, cap[b]), rk, cap[b], cls[b],
+                    std::int32_t(bank), std::int32_t(expert), std::int8_t(b)});
+                raw_total += raw_bytes;
+                stored_total += len[b];
+            }
+            ++filled_experts;
         }
         close_fds();
 
-        // Any leftover tail space >= normal_bytes becomes extra free swap slots.
+        // Any leftover tail space >= normal_bytes becomes extra free normal blob swap slots.
         for (;;) {
             const auto [at, rk] = alloc_tail(normal_bytes);
             if (!at) { break; }
             const auto idx = std::int32_t(fxs_pool->slots.size());
             fxs_pool->slots.push_back(FxsHostSlot{
-                at, backing.pinned_device_alias(at, normal_bytes), rk, normal_bytes, 0u, -1, -1});
+                at, backing.pinned_device_alias(at, normal_bytes), rk, normal_bytes, 0u, -1, -1, -1});
             fxs_pool->free_slots[0].push_back(idx);
         }
 
@@ -436,7 +403,7 @@ void pal2_compact_experts(const artifact::Reader& reader,
         const double ratio = raw_total ? double(stored_total) / double(raw_total) : 1.0;
         std::fprintf(stderr,
                      "Mistral 5: FXS %s host pool %zu/%zu pinned (+%zu filled), "
-                     "%zu swap slots (%zu free normal + %zu free large), "
+                     "%zu blob swap slots (%zu free normal + %zu free large), "
                      "%.1f/%.1f MiB (R=%.6f), raw-scale fallback %zu (invalid %zu), "
                      "%zu left for exclusive VRAM prime\n",
                      label, complete, total_experts, filled_experts, fxs_pool->slots.size(),

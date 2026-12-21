@@ -1595,46 +1595,45 @@ int rans_delivery(DeviceContext& device, const std::filesystem::path& path) {
 int fxs_exclusive(DeviceContext& device, const std::filesystem::path& path) {
     if (vmm::granularity(device.device) == 0) { return 0; }
     Fixture fixture(true, path, 0); // equal blob sizes across layers -> single pool
-    constexpr std::uint32_t kAlignedGu   = (kGu + 255u) / 256u * 256u;
-    constexpr std::uint32_t kHostSlotSz  = (kAlignedGu + kDown + 255u) / 256u * 256u;
-    constexpr std::size_t kPinnedExperts = 34; // bottom 34 experts in host RAM
-    constexpr std::size_t kFreeHostSlots = 8;
-    constexpr std::size_t kTotalHostSlots = kPinnedExperts + kFreeHostSlots;
-    PinnedHostBuffer host_arena(kTotalHostSlots * kHostSlotSz);
+    constexpr std::uint32_t kHostBlobSz   = (kGu + 255u) / 256u * 256u;
+    constexpr std::size_t kPinnedExperts  = 34; // bottom 34 experts in host RAM
+    constexpr std::size_t kFreeHostBlobs  = 16;
+    constexpr std::size_t kTotalHostBlobs = kPinnedExperts * 2 + kFreeHostBlobs;
+    PinnedHostBuffer host_arena(kTotalHostBlobs * kHostBlobSz);
     std::memset(host_arena.data(), 0, host_arena.size());
     auto* arena_base = static_cast<std::byte*>(host_arena.data());
     const auto region_key = reinterpret_cast<std::uintptr_t>(arena_base);
     FxsHostPool host_pool;
-    host_pool.normal_bytes = kHostSlotSz;
-    host_pool.large_bytes  = kHostSlotSz;
+    host_pool.normal_bytes = kHostBlobSz;
+    host_pool.large_bytes  = kHostBlobSz;
 
-    // Populate bottom 34 experts (layers 0..3, higher expert ids first) into host swap slots;
-    // leave the top 30 experts unpinned so prime() loads them exclusively into VRAM.
-    std::size_t placed = 0;
-    for (int e = kExperts - 1; e >= 0 && placed < kPinnedExperts; --e) {
-        for (int l = 0; l < kLayers && placed < kPinnedExperts; ++l) {
+    // Populate bottom 34 experts (layers 0..3, higher expert ids first) into per-blob host swap
+    // slots; leave the top 30 experts unpinned so prime() loads them exclusively into VRAM.
+    std::size_t placed_experts = 0, slot_cursor = 0;
+    for (int e = kExperts - 1; e >= 0 && placed_experts < kPinnedExperts; --e) {
+        for (int l = 0; l < kLayers && placed_experts < kPinnedExperts; ++l) {
             auto& blobs = fixture.layers[std::size_t(l)].experts[std::size_t(e)];
-            std::byte* slot_ptr = arena_base + placed * kHostSlotSz;
             for (int b = 0; b < 2; ++b) {
-                const std::uint64_t off = b ? kAlignedGu : 0;
+                std::byte* slot_ptr = arena_base + slot_cursor * kHostBlobSz;
                 for (std::uint64_t i = 0; i < blobs[std::size_t(b)].bytes; ++i) {
-                    slot_ptr[off + i] = std::byte(signature(l, e, b, i));
+                    slot_ptr[i] = std::byte(signature(l, e, b, i));
                 }
                 blobs[std::size_t(b)].origin        = blobs[std::size_t(b)].extents;
                 blobs[std::size_t(b)].extents.clear();
-                blobs[std::size_t(b)].pinned        = slot_ptr + off;
+                blobs[std::size_t(b)].pinned        = slot_ptr;
                 blobs[std::size_t(b)].pinned_region = region_key;
+                host_pool.slots.push_back(FxsHostSlot{
+                    slot_ptr, nullptr, region_key, kHostBlobSz, 0u, l, e, std::int8_t(b)});
+                ++slot_cursor;
             }
-            host_pool.slots.push_back(
-                FxsHostSlot{slot_ptr, nullptr, region_key, kHostSlotSz, 0u, l, e});
-            ++placed;
+            ++placed_experts;
         }
     }
-    for (std::size_t i = 0; i < kFreeHostSlots; ++i) {
-        std::byte* slot_ptr = arena_base + (placed + i) * kHostSlotSz;
+    for (std::size_t i = 0; i < kFreeHostBlobs; ++i) {
+        std::byte* slot_ptr = arena_base + (slot_cursor + i) * kHostBlobSz;
         const auto idx = std::int32_t(host_pool.slots.size());
         host_pool.slots.push_back(
-            FxsHostSlot{slot_ptr, nullptr, region_key, kHostSlotSz, 0u, -1, -1});
+            FxsHostSlot{slot_ptr, nullptr, region_key, kHostBlobSz, 0u, -1, -1, -1});
         host_pool.free_slots[0].push_back(idx);
     }
 

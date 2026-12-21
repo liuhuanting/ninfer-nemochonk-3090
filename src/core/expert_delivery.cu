@@ -328,7 +328,7 @@ struct ExpertDelivery::Impl {
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
         std::vector<std::int8_t> bank_of;
-        // FXS: host swap slot index in fxs_host->slots (-1: not in host RAM).
+        // FXS: per-blob host swap slot index [expert * blobs + b] in fxs_host->slots (-1: none).
         std::vector<std::int32_t> host_slot_of;
     };
     struct Bank {
@@ -579,19 +579,19 @@ struct ExpertDelivery::Impl {
     std::size_t fxs_prob_count = 0, fxs_prot_count = 0;
     std::vector<std::int32_t> fxs_free_lent;
     struct FxsPendingD2H {
-        bool vram_is_lent       = false;
-        std::int32_t vram_idx   = -1;
-        std::size_t layer       = 0;
-        std::int32_t expert     = -1;
-        std::int32_t host_slot  = -1;
+        bool vram_is_lent        = false;
+        std::int32_t vram_idx    = -1;
+        std::size_t layer        = 0;
+        std::int32_t expert      = -1;
         std::uint32_t blob_count = 0;
+        std::int32_t host_slot[2]{-1, -1};
         std::uint64_t len[2]{};
         std::uint64_t pal[2]{};
-        std::uint64_t off1      = 0;
     };
     struct FxsPendingHostRelease {
         std::size_t layer      = 0;
         std::int32_t expert    = -1;
+        std::uint8_t blob_idx  = 0;
         std::int32_t host_slot = -1;
     };
     struct FxsD2HCopy {
@@ -839,7 +839,7 @@ struct ExpertDelivery::Impl {
             }
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
-            layer.host_slot_of.assign(count, -1);
+            layer.host_slot_of.assign(count * blobs, -1);
             layer.table_bytes = count * spec.aliases.size() * sizeof(void*);
             layer.pal2_words  = any_pal2 ? (count + 31) / 32 : 0;
             const auto bytes  = layer.table_bytes +
@@ -861,11 +861,15 @@ struct ExpertDelivery::Impl {
         if (fxs_host) {
             for (std::size_t i = 0; i < fxs_host->slots.size(); ++i) {
                 const auto& hs = fxs_host->slots[i];
-                if (hs.layer >= 0 && std::size_t(hs.layer) < layers.size() &&
-                    hs.expert >= 0 &&
-                    std::size_t(hs.expert) < layers[std::size_t(hs.layer)].host_slot_of.size()) {
-                    layers[std::size_t(hs.layer)].host_slot_of[std::size_t(hs.expert)] =
-                        std::int32_t(i);
+                if (hs.layer >= 0 && std::size_t(hs.layer) < layers.size() && hs.expert >= 0 &&
+                    hs.blob >= 0) {
+                    auto& layer = layers[std::size_t(hs.layer)];
+                    const std::size_t nb = layer.source.experts.front().size();
+                    if (std::size_t(hs.expert) < layer.source.experts.size() &&
+                        std::size_t(hs.blob) < nb) {
+                        layer.host_slot_of[std::size_t(hs.expert) * nb + std::size_t(hs.blob)] =
+                            std::int32_t(i);
+                    }
                 }
             }
         }
@@ -1673,6 +1677,33 @@ struct ExpertDelivery::Impl {
         if (fxs_host->free_slots[cls].size() > min_keep) { return true; }
         return cls == 0 && fxs_host->free_slots[1].size() > std::max<std::size_t>(8, min_keep);
     }
+    [[nodiscard]] bool fxs_expert_in_host(std::size_t li, std::int32_t e) const noexcept {
+        const auto& layer = layers[li];
+        const std::size_t nb = layer.source.experts.front().size();
+        for (std::size_t b = 0; b < nb; ++b) {
+            if (layer.host_slot_of[std::size_t(e) * nb + b] < 0) { return false; }
+        }
+        return true;
+    }
+    void fxs_return_host_slot(std::int32_t h) {
+        if (h < 0 || !fxs_host) { return; }
+        auto& hs = fxs_host->slots[std::size_t(h)];
+        hs.layer = hs.expert = -1;
+        hs.blob = -1;
+        fxs_host->free_slots[hs.size_class].push_back(h);
+    }
+    [[nodiscard]] bool fxs_take_host_slots(std::size_t nb, const std::vector<std::uint64_t>& lens,
+                                           std::int32_t out[2], std::size_t min_keep = 0) {
+        out[0] = out[1] = -1;
+        for (std::size_t b = 0; b < nb && b < 2; ++b) {
+            out[b] = fxs_take_host_slot(lens[b], min_keep);
+            if (out[b] < 0) {
+                for (std::size_t k = 0; k < b; ++k) { fxs_return_host_slot(out[k]); out[k] = -1; }
+                return false;
+            }
+        }
+        return true;
+    }
     void fxs_issue_d2h() {
         if (fxs_d2h_copies.empty()) { return; }
         for (const auto& c : fxs_d2h_copies) {
@@ -1687,35 +1718,37 @@ struct ExpertDelivery::Impl {
         fxs_issue_d2h();
         if (fxs_d2h_done) { CUDA_CHECK(ninfer::wait_for_event(fxs_d2h_done)); }
         for (const auto& d : fxs_d2h_pending) {
-            auto& hs = fxs_host->slots[std::size_t(d.host_slot)];
-            hs.layer  = std::int32_t(d.layer);
-            hs.expert = d.expert;
             auto& layer = layers[d.layer];
             auto& blobs = layer.source.experts[std::size_t(d.expert)];
-            const std::uint64_t offs[2] = {0, d.off1};
-            for (std::size_t b = 0; b < blobs.size(); ++b) {
+            const std::size_t nb = blobs.size();
+            for (std::size_t b = 0; b < nb && b < 2; ++b) {
+                const std::int32_t h = d.host_slot[b];
+                if (h < 0) { continue; }
+                auto& hs = fxs_host->slots[std::size_t(h)];
+                hs.layer  = std::int32_t(d.layer);
+                hs.expert = d.expert;
+                hs.blob   = std::int8_t(b);
                 auto& blob = blobs[b];
                 if (blob.origin.empty() && !blob.extents.empty()) { blob.origin = blob.extents; }
                 blob.extents.clear();
-                blob.pinned        = hs.host + offs[b];
-                blob.pinned_device = hs.device_alias
-                                         ? static_cast<const std::byte*>(hs.device_alias) + offs[b]
-                                         : nullptr;
+                blob.pinned        = hs.host;
+                blob.pinned_device = hs.device_alias;
                 blob.pinned_region = hs.region;
                 blob.pal2_bytes    = d.pal[b];
+                layer.host_slot_of[std::size_t(d.expert) * nb + b] = h;
             }
-            layer.host_slot_of[std::size_t(d.expert)] = d.host_slot;
             fxs_push_free_vram(d.vram_is_lent, d.vram_idx);
         }
         fxs_d2h_pending.clear();
     }
     // Picks the coldest eligible SLRU victim across unified VRAM slots (Probationary LRU first,
     // then Protected LRU), skipping active-layer routed experts, pending slots, wrong persistent
-    // pools, and already-picked victims. Returns {vram_uid, host_slot (-2 none, -1 already host)}.
-    [[nodiscard]] std::pair<std::int32_t, std::int32_t>
-    fxs_pick_victim(std::size_t active_li, std::uint32_t want_pool,
-                    const std::vector<std::int32_t>& picked) {
-        const auto scan = [&](std::int32_t start) -> std::pair<std::int32_t, std::int32_t> {
+    // pools, and already-picked victims. Populates `out_h[0..nb-1]` (-1 if victim already in host).
+    [[nodiscard]] std::int32_t fxs_pick_victim(std::size_t active_li, std::uint32_t want_pool,
+                                               const std::vector<std::int32_t>& picked,
+                                               std::int32_t out_h[2]) {
+        out_h[0] = out_h[1] = -1;
+        const auto scan = [&](std::int32_t start) -> std::int32_t {
             for (std::int32_t uid = start; uid >= 0; uid = fxs_nodes[std::size_t(uid)].prev) {
                 if (std::find(picked.begin(), picked.end(), uid) != picked.end()) { continue; }
                 const bool is_lent = std::size_t(uid) >= slots.size();
@@ -1736,24 +1769,20 @@ struct ExpertDelivery::Impl {
                 }
                 if (vl < 0 || ve < 0) { continue; }
                 if (std::size_t(vl) == active_li && call_routed[std::size_t(ve)]) { continue; }
-                if (layers[std::size_t(vl)].host_slot_of[std::size_t(ve)] >= 0) {
-                    return {uid, -1};
+                if (fxs_expert_in_host(std::size_t(vl), ve)) {
+                    out_h[0] = out_h[1] = -1;
+                    return uid;
                 }
                 const auto& stored =
                     is_lent ? lent_slots[std::size_t(idx)].stored_bytes
                             : slots[std::size_t(idx)].stored_bytes;
-                const std::uint64_t len0 = stored.empty() ? 0 : stored[0];
-                const std::uint64_t len1 = stored.size() > 1 ? stored[1] : 0;
-                const std::uint64_t need =
-                    stored.size() > 1 ? aligned(len0) + len1 : len0;
-                const std::int32_t h_dst = fxs_take_host_slot(need, 0);
-                if (h_dst < 0) { continue; }
-                return {uid, h_dst};
+                if (!fxs_take_host_slots(stored.size(), stored, out_h, 0)) { continue; }
+                return uid;
             }
-            return {-1, -2};
+            return -1;
         };
-        auto res = scan(fxs_prob_tail);
-        if (res.first >= 0) { return res; }
+        const auto uid = scan(fxs_prob_tail);
+        if (uid >= 0) { return uid; }
         return scan(fxs_prot_tail);
     }
 
@@ -1766,20 +1795,18 @@ struct ExpertDelivery::Impl {
         // Release H2D source host slots (copies stream already finished in serve()).
         for (const auto& rel : fxs_host_release) {
             auto& layer = layers[rel.layer];
-            if (layer.host_slot_of[std::size_t(rel.expert)] == rel.host_slot) {
-                auto& blobs = layer.source.experts[std::size_t(rel.expert)];
-                for (auto& blob : blobs) {
-                    blob.extents       = blob.origin;
-                    blob.pinned        = nullptr;
-                    blob.pinned_device = nullptr;
-                    blob.pinned_region = 0;
-                    blob.pal2_bytes    = 0;
-                }
-                layer.host_slot_of[std::size_t(rel.expert)] = -1;
+            const std::size_t nb = layer.source.experts.front().size();
+            const std::size_t key = std::size_t(rel.expert) * nb + std::size_t(rel.blob_idx);
+            if (layer.host_slot_of[key] == rel.host_slot) {
+                auto& blob = layer.source.experts[std::size_t(rel.expert)][std::size_t(rel.blob_idx)];
+                blob.extents       = blob.origin;
+                blob.pinned        = nullptr;
+                blob.pinned_device = nullptr;
+                blob.pinned_region = 0;
+                blob.pal2_bytes    = 0;
+                layer.host_slot_of[key] = -1;
             }
-            auto& hs = fxs_host->slots[std::size_t(rel.host_slot)];
-            hs.layer = hs.expert = -1;
-            fxs_host->free_slots[hs.size_class].push_back(rel.host_slot);
+            fxs_return_host_slot(rel.host_slot);
         }
         fxs_host_release.clear();
     }
@@ -3206,13 +3233,13 @@ struct ExpertDelivery::Impl {
             if (!wide && options.fxs && s < 0) {
                 const auto& blobs = layer.source.experts[std::size_t(e)];
                 const std::size_t nb = blobs.size();
-                const std::int32_t h_src = layer.host_slot_of[std::size_t(e)];
+                const bool in_host = fxs_expert_in_host(li, e);
                 const std::uint64_t slot_cap =
                     std::min(pools[layer.pool].slot_bytes, slot_bytes);
                 bool can_admit = true;
                 FxsStagedSsd staged_ssd;
                 std::uint64_t in_len[2]{}, in_pal[2]{}, in_off1 = 0, in_total = 0;
-                if (h_src >= 0) {
+                if (in_host) {
                     for (std::size_t b = 0; b < nb && b < 2; ++b) {
                         in_pal[b] = blobs[b].pal2_bytes;
                         in_len[b] = in_pal[b] ? in_pal[b] : blobs[b].bytes;
@@ -3250,7 +3277,8 @@ struct ExpertDelivery::Impl {
                     // Replenish the VRAM free reserve via concurrent D2H of the coldest SLRU
                     // victim when free VRAM dips below fxs_reserve_target().
                     if (fxs_free_vram_count(layer.pool) < fxs_reserve_target()) {
-                        const auto [v_uid, h_dst] = fxs_pick_victim(li, layer.pool, fxs_picked);
+                        std::int32_t h_dst[2]{-1, -1};
+                        const auto v_uid = fxs_pick_victim(li, layer.pool, fxs_picked, h_dst);
                         if (v_uid >= 0) {
                             fxs_picked.push_back(v_uid);
                             slru_remove(v_uid);
@@ -3288,36 +3316,22 @@ struct ExpertDelivery::Impl {
                                 ps.pending = false;
                                 ++delta.evictions;
                             }
-                            if (h_dst >= 0) {
-                                const auto& hs = fxs_host->slots[std::size_t(h_dst)];
+                            if (h_dst[0] >= 0) {
                                 const std::size_t vnb = v_len->size();
-                                const std::uint64_t vl0 = vnb > 0 ? (*v_len)[0] : 0;
-                                const std::uint64_t vl1 = vnb > 1 ? (*v_len)[1] : 0;
-                                const std::uint64_t v_host_off1 = vnb > 1 ? aligned(vl0) : 0;
-                                if (vnb == 2 && (*v_off)[0] == 0 && (*v_off)[1] == v_host_off1) {
-                                    const std::uint64_t bytes = v_host_off1 + vl1;
-                                    fxs_d2h_copies.push_back({hs.host, v_base, std::size_t(bytes)});
-                                    delta.fxs_d2h_bytes += bytes;
-                                } else {
-                                    const std::uint64_t hoffs[2] = {0, v_host_off1};
-                                    for (std::size_t b = 0; b < vnb && b < 2; ++b) {
-                                        fxs_d2h_copies.push_back(
-                                            {hs.host + hoffs[b], v_base + (*v_off)[b],
-                                             std::size_t((*v_len)[b])});
-                                        delta.fxs_d2h_bytes += (*v_len)[b];
-                                    }
-                                }
                                 FxsPendingD2H pend;
                                 pend.vram_is_lent = v_lent;
                                 pend.vram_idx     = v_idx;
                                 pend.layer        = vl;
                                 pend.expert       = ve;
-                                pend.host_slot    = h_dst;
                                 pend.blob_count   = std::uint32_t(vnb);
-                                pend.off1         = v_host_off1;
                                 for (std::size_t b = 0; b < vnb && b < 2; ++b) {
-                                    pend.len[b] = (*v_len)[b];
-                                    pend.pal[b] = (*v_pal)[b];
+                                    const auto& hs = fxs_host->slots[std::size_t(h_dst[b])];
+                                    fxs_d2h_copies.push_back(
+                                        {hs.host, v_base + (*v_off)[b], std::size_t((*v_len)[b])});
+                                    delta.fxs_d2h_bytes += (*v_len)[b];
+                                    pend.host_slot[b] = h_dst[b];
+                                    pend.len[b]       = (*v_len)[b];
+                                    pend.pal[b]       = (*v_pal)[b];
                                 }
                                 fxs_d2h_pending.push_back(pend);
                                 ++delta.fxs_swaps;
@@ -3345,19 +3359,22 @@ struct ExpertDelivery::Impl {
                         dst_len[1] = in_len[1];
                         dst_wr[0]  = in_len[0];
                         dst_wr[1]  = in_len[1];
-                        if (h_src >= 0) {
-                            const auto& hs = fxs_host->slots[std::size_t(h_src)];
-                            Piece piece;
-                            piece.target = dst_base;
-                            piece.pinned = hs.host;
-                            piece.pinned_device =
-                                hs.device_alias
-                                    ? static_cast<const std::byte*>(hs.device_alias)
-                                    : hs.host;
-                            piece.region = hs.region;
-                            piece.bytes  = in_total;
-                            pieces.push_back(std::move(piece));
-                            fxs_host_release.push_back({li, e, h_src});
+                        if (in_host) {
+                            for (std::size_t b = 0; b < 2; ++b) {
+                                const auto h_src = layer.host_slot_of[std::size_t(e) * nb + b];
+                                const auto& hs = fxs_host->slots[std::size_t(h_src)];
+                                Piece piece;
+                                piece.target = dst_base + dst_off[b];
+                                piece.pinned = hs.host;
+                                piece.pinned_device =
+                                    hs.device_alias
+                                        ? static_cast<const std::byte*>(hs.device_alias)
+                                        : hs.host;
+                                piece.region = hs.region;
+                                piece.bytes  = in_len[b];
+                                pieces.push_back(std::move(piece));
+                                fxs_host_release.push_back({li, e, std::uint8_t(b), h_src});
+                            }
                         } else {
                             transfer(copies, dst_base, staged_ssd.ptr, std::size_t(in_total),
                                      cudaMemcpyHostToDevice);
@@ -3376,8 +3393,11 @@ struct ExpertDelivery::Impl {
                                     {dst_base + dst_off[b] + blob.bytes, dst_wr[b] - blob.bytes});
                             }
                             dst_wr[b] = dst_len[b];
+                            if (in_host) {
+                                const auto h_src = layer.host_slot_of[std::size_t(e) * nb + b];
+                                fxs_host_release.push_back({li, e, std::uint8_t(b), h_src});
+                            }
                         }
-                        if (h_src >= 0) { fxs_host_release.push_back({li, e, h_src}); }
                     }
                     if (!dst_is_lent) {
                         occupy(dst_idx, li, e, false);
@@ -3883,40 +3903,25 @@ struct ExpertDelivery::Impl {
                         slru_push_seg(fxs_uid(true, l), prev_seg ? prev_seg : 1);
                         continue;
                     }
-                    if (layers[vl].host_slot_of[std::size_t(ve)] < 0) {
+                    if (!fxs_expert_in_host(vl, ve)) {
                         const std::size_t vnb = ps.stored_bytes.size();
-                        const std::uint64_t vl0 = vnb > 0 ? ps.stored_bytes[0] : 0;
-                        const std::uint64_t vl1 = vnb > 1 ? ps.stored_bytes[1] : 0;
-                        const std::uint64_t v_host_off1 = vnb > 1 ? aligned(vl0) : 0;
-                        const std::uint64_t need = vnb > 1 ? v_host_off1 + vl1 : vl0;
-                        const auto h_dst = fxs_take_host_slot(need, 8);
-                        if (h_dst >= 0) {
-                            const auto& hs = fxs_host->slots[std::size_t(h_dst)];
-                            if (vnb == 2 && ps.blob_offset[0] == 0 &&
-                                ps.blob_offset[1] == v_host_off1) {
-                                fxs_d2h_copies.push_back(
-                                    {hs.host, slot_base(s), std::size_t(need)});
-                                delta.fxs_d2h_bytes += need;
-                            } else {
-                                const std::uint64_t hoffs[2] = {0, v_host_off1};
-                                for (std::size_t b = 0; b < vnb && b < 2; ++b) {
-                                    fxs_d2h_copies.push_back(
-                                        {hs.host + hoffs[b], slot_base(s) + ps.blob_offset[b],
-                                         std::size_t(ps.stored_bytes[b])});
-                                    delta.fxs_d2h_bytes += ps.stored_bytes[b];
-                                }
-                            }
+                        std::int32_t h_dst[2]{-1, -1};
+                        if (fxs_take_host_slots(vnb, ps.stored_bytes, h_dst, 16)) {
                             FxsPendingD2H pend;
                             pend.vram_is_lent = false;
                             pend.vram_idx     = -1; // slot is being unmapped, do not push back
                             pend.layer        = vl;
                             pend.expert       = ve;
-                            pend.host_slot    = h_dst;
                             pend.blob_count   = std::uint32_t(vnb);
-                            pend.off1         = v_host_off1;
                             for (std::size_t b = 0; b < vnb && b < 2; ++b) {
-                                pend.len[b] = ps.stored_bytes[b];
-                                pend.pal[b] = ps.pal_bytes[b];
+                                const auto& hs = fxs_host->slots[std::size_t(h_dst[b])];
+                                fxs_d2h_copies.push_back(
+                                    {hs.host, slot_base(s) + ps.blob_offset[b],
+                                     std::size_t(ps.stored_bytes[b])});
+                                delta.fxs_d2h_bytes += ps.stored_bytes[b];
+                                pend.host_slot[b] = h_dst[b];
+                                pend.len[b]       = ps.stored_bytes[b];
+                                pend.pal[b]       = ps.pal_bytes[b];
                             }
                             fxs_d2h_pending.push_back(pend);
                             ++delta.fxs_swaps;
@@ -4517,7 +4522,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         std::vector<std::tuple<std::uint64_t, std::size_t, std::int32_t>> unpinned;
         for (std::size_t li = 0; li < p.layers.size(); ++li) {
             for (std::size_t e = 0; e < p.layers[li].source.experts.size(); ++e) {
-                if (p.layers[li].host_slot_of[e] < 0) {
+                if (!p.fxs_expert_in_host(li, std::int32_t(e))) {
                     unpinned.emplace_back(counts[li][e], li, std::int32_t(e));
                 }
             }

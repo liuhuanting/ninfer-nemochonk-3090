@@ -112,10 +112,11 @@ struct ExpertCpuOptions {
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
 };
 
-// Fixed-size pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
-// Each slot holds all blobs of one complete expert packed at 256-byte alignment (blob 0 at +0,
-// blob 1 at +align256(blob0_bytes)). Two size classes avoid wasting RAM on high-entropy outliers
-// while keeping O(1) zero-fragmentation allocation during decode swaps.
+// Fixed-size per-blob pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
+// Each slot holds one expert blob (w1 or w2) in-place within its registered pinned host region.
+// Two size classes (normal ~1.54 MiB fitting 100% of w2 and >93% of w1; large = raw size) avoid
+// wasting RAM on high-entropy outliers while keeping O(1) zero-fragmentation allocation and
+// zero extra host RAM during load-time compaction.
 struct FxsHostSlot {
     std::byte* host          = nullptr;
     const void* device_alias = nullptr;
@@ -124,6 +125,7 @@ struct FxsHostSlot {
     std::uint8_t size_class  = 0; // 0 = normal, 1 = large
     std::int32_t layer       = -1;
     std::int32_t expert      = -1;
+    std::int8_t blob         = -1;
 };
 
 struct FxsHostPool {
