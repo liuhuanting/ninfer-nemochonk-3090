@@ -1569,6 +1569,7 @@ void prompt_span_borrow_math() {
         void* const va = region.data();
         const unsigned char sentinel = 0x5A;
         expect(cudaMemset(va, sentinel, g) == cudaSuccess, "loanable test: write sentinel failed");
+        expect(cudaDeviceSynchronize() == cudaSuccess, "loanable test: sync before unmap failed");
         region.unmap(g, region.bytes() - g);
         expect(region.data() == va && region.mapped_bytes() == g,
                "loanable test: unmap tail changed VA or resident prefix");
@@ -1577,6 +1578,8 @@ void prompt_span_borrow_math() {
             expect(scratch.map(0, scratch.bytes()), "loanable test: reuse map failed");
             expect(cudaMemset(scratch.data(), 0xA5, scratch.bytes()) == cudaSuccess,
                    "loanable test: scratch write failed");
+            expect(cudaDeviceSynchronize() == cudaSuccess,
+                   "loanable test: sync before scratch unmap failed");
         }
         expect(region.map(0, region.bytes()), "loanable test: restore map failed");
         expect(region.data() == va && region.mapped_bytes() == region.bytes(),
