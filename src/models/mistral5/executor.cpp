@@ -125,6 +125,65 @@ struct FixedWorkspace {
     std::size_t reclaimable() const { return region ? region.bytes() - resident : 0; }
 };
 
+// A fixed-VA buffer backed at rest whose provably idle tail granules can be lent temporarily to a
+// wide prompt span and restored at the same VAs on return (preserving CUDA Graph pointers).
+struct LoanableBuffer {
+    DeviceBuffer owned;
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0;      // logical bytes
+    std::size_t lent_bytes = 0; // physical tail bytes currently unmapped
+
+    void reset(std::size_t n, bool loanable, int device, const char* what) {
+        bytes = n;
+        lent_bytes = 0;
+        p = nullptr;
+        owned = {};
+        region = {};
+        if (!n) { return; }
+        if (loanable) {
+            region = GrowableRegion(n, {.device = device});
+            if (!region.map(0, region.bytes())) {
+                throw DeviceMemoryExhausted(std::string("Mistral 5 Nano: cannot back ") + what);
+            }
+            p = region.data();
+        } else {
+            owned = DeviceBuffer(n);
+            p = owned.p;
+        }
+    }
+
+    std::size_t lendable(std::size_t keep_bytes = 0) const noexcept {
+        if (!region) { return 0; }
+        const std::size_t g = region.granule();
+        const std::size_t keep = std::min(region.bytes(), (keep_bytes + g - 1) / g * g);
+        const std::size_t mapped = region.bytes() - lent_bytes;
+        return mapped > keep ? mapped - keep : 0;
+    }
+
+    std::size_t lend(std::size_t want, std::size_t keep_bytes = 0) {
+        if (!region || !want) { return 0; }
+        const std::size_t g = region.granule();
+        const std::size_t avail = lendable(keep_bytes);
+        const std::size_t take = std::min(avail, (want + g - 1) / g * g);
+        if (!take) { return 0; }
+        region.unmap(region.bytes() - lent_bytes - take, take);
+        lent_bytes += take;
+        return take;
+    }
+
+    std::size_t missing() const noexcept {
+        return region ? region.unmapped_bytes(0, region.bytes()) : 0;
+    }
+
+    bool restore() {
+        if (!region || !lent_bytes) { return true; }
+        if (!region.map(0, region.bytes())) { return false; }
+        lent_bytes = 0;
+        return true;
+    }
+};
+
 struct Sequence {
     std::uint32_t position{};
     std::uint32_t proposed{};
@@ -196,7 +255,8 @@ struct Executor::Impl {
         void* p           = nullptr;
         std::size_t bytes = 0;
     };
-    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, indices;
+    DeviceBuffer handle_workspace, workspace_arena, tokens, position, indices;
+    LoanableBuffer logits;
     FixedWorkspace streams;
     DeviceBuffer weights, branch, routing;
     DeviceBuffer fused_flags; // a fused narrow call's arrived/done counters (kernels.h)
@@ -286,7 +346,7 @@ struct Executor::Impl {
     bool span_borrow                           = false;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
-    DeviceBuffer verification_trail;
+    LoanableBuffer verification_trail;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -331,7 +391,8 @@ struct Executor::Impl {
           sequences(options.sequences) {
         fused_narrow = std::getenv("NINFER_NO_FUSED_NARROW") == nullptr;
         if (options.trail_rows) {
-            verification_trail = DeviceBuffer(std::size_t(options.trail_rows) * recurrent_bytes());
+            verification_trail.reset(std::size_t(options.trail_rows) * recurrent_bytes(), growing,
+                                     device.rank(0).device, "the verification trail");
             memory.trail_bytes = verification_trail.bytes;
             memory.kv_bytes += memory.trail_bytes;
             kv_fixed += memory.trail_bytes;
@@ -388,7 +449,9 @@ struct Executor::Impl {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(branch, recurrent_bytes());
-        reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
+        logits.reset(std::size_t(kMaxLogitRows) * vocab * sizeof(B), growing,
+                     device.rank(0).device, "logits");
+        memory.workspace_bytes += logits.bytes;
         reserve(position, kSpanChunks * sizeof(int));
         reserve(indices, n * selected * sizeof(int));
         reserve(weights, n * selected * sizeof(float));
@@ -723,11 +786,25 @@ struct Executor::Impl {
     // fits with it; one chunk when no wider span fits. A refused full span still runs in the
     // widest spans that fit, so a layer's bank fills once a span instead of once a chunk; a
     // span without the words tail only re-decodes its coded matrices per chunk.
-    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n) {
+    std::size_t logits_keep_bytes(std::uint32_t rows, std::uint32_t first) const noexcept {
+        return (std::size_t(first) + rows) * vocab * sizeof(B);
+    }
+
+    bool trail_idle_for_span(bool verifies) const noexcept {
+        return !verifies &&
+               std::none_of(sequences.begin(), sequences.end(),
+                            [](const Sequence& s) { return s.proposed > 1; });
+    }
+
+    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n, std::uint32_t rows,
+                                                  std::uint32_t first, bool verifies) {
         const std::uint32_t chunk = options.prefill_chunk;
         if (!span_borrow || n <= chunk) { return {n, true}; }
-        const auto memory        = delivery->memory();
-        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const auto memory            = delivery->memory();
+        const std::uint64_t keep     = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::uint64_t loanable =
+            (trail_idle_for_span(verifies) ? verification_trail.lendable() : 0) +
+            logits.lendable(logits_keep_bytes(rows, first));
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const auto fits = [&](std::uint32_t tokens, bool with_words) {
@@ -735,7 +812,7 @@ struct Executor::Impl {
                 streams.borrow_bytes(std::size_t(tokens) * span_row) +
                 (with_words ? words.borrow_bytes(words.bytes) : 0);
             return prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
-                                           keep);
+                                           keep, loanable);
         };
         if (fits(n, true)) { return {n, true}; }
         if (fits(n, false)) { return {n, false}; }
@@ -749,49 +826,89 @@ struct Executor::Impl {
 
     // Map a wide span's fixed-VA tails after its KV rows are backed. The borrow must fit beside
     // the locked profile experts (prompt_span_borrow_fits: backed KV already shrank the cache in
-    // back(), so only the borrow itself is charged); otherwise step() runs the widest spans that
-    // fit, or ordinary chunks from the permanently resident prefix, without changing their
-    // arithmetic.
-    bool borrow_span(std::uint32_t n, bool with_words) {
+    // back(), so only the borrow itself is charged); when shrinkable cache and free headroom alone
+    // fall short, provably idle fixed-VA tails (verification_trail when no sequence has an
+    // uncommitted verification round, and logits past first + rows) are lent for the span and
+    // restored in give_back_span() on both success and failure.
+    bool borrow_span(std::uint32_t n, bool with_words, std::uint32_t rows, std::uint32_t first,
+                     bool verifies) {
         if (!span_borrow) { return true; }
         const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
-        const std::size_t word_bytes = with_words ? words.borrow_bytes(words.bytes) : 0;
-        const std::uint64_t borrow = stream_bytes + word_bytes;
-        const auto memory = delivery->memory();
-        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::size_t word_bytes   = with_words ? words.borrow_bytes(words.bytes) : 0;
+        const std::uint64_t borrow     = stream_bytes + word_bytes;
+        const auto memory              = delivery->memory();
+        const std::uint64_t keep       = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const bool trail_idle          = trail_idle_for_span(verifies);
+        const std::size_t keep_logits  = logits_keep_bytes(rows, first);
+        const std::uint64_t loanable =
+            (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_logits);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
-                                     keep)) {
+        if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free, keep,
+                                     loanable)) {
             words_active = words.baseline;
             std::fprintf(stderr,
                          "Mistral 5: prompt-span borrow refused at %u tokens (borrow %llu > "
-                         "cache %llu - locked %llu + free %llu - keep %llu); using smaller spans\n",
+                         "cache %llu - locked %llu + free %llu - keep %llu + loan %llu); "
+                         "using smaller spans\n",
                          n, static_cast<unsigned long long>(borrow),
                          static_cast<unsigned long long>(memory.cache_bytes),
                          static_cast<unsigned long long>(memory.locked_bytes),
                          static_cast<unsigned long long>(free),
-                         static_cast<unsigned long long>(keep));
+                         static_cast<unsigned long long>(keep),
+                         static_cast<unsigned long long>(loanable));
             return false;
         }
-        const std::uint64_t need = borrow + keep;
-        while (free < need) {
-            const auto freed = delivery->shrink_cache(
-                std::max<std::uint64_t>(need - free, 64ULL << 20));
-            if (!freed) { break; }
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        }
-        if (!streams.borrow(std::size_t(n) * span_row) ||
-            (with_words && !words.borrow(words.bytes))) {
-            streams.release();
-            words.release();
-            words_active = words.baseline;
-            (void)cudaGetLastError();
-            delivery->grow_cache();
-            std::fprintf(stderr,
-                         "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
-                         n);
-            return false;
+        const std::uint64_t loan_want =
+            prompt_span_loan_needed(borrow, memory.cache_bytes, memory.locked_bytes, free, keep);
+        bool synced_for_loan = false;
+        std::uint64_t total_lent = 0;
+        const auto lend_up_to = [&](std::uint64_t want) {
+            if (!want || total_lent >= borrow) { return; }
+            want = std::min<std::uint64_t>(want, borrow - total_lent);
+            if (!synced_for_loan) {
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                synced_for_loan = true;
+            }
+            std::uint64_t lent = 0;
+            if (trail_idle) { lent += verification_trail.lend(want); }
+            if (lent < want) { lent += logits.lend(want - lent, keep_logits); }
+            total_lent += lent;
+        };
+        try {
+            if (loan_want) {
+                lend_up_to(loan_want);
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            const std::uint64_t need = borrow + keep;
+            const std::uint64_t shrinkable =
+                memory.cache_bytes > memory.locked_bytes ? memory.cache_bytes - memory.locked_bytes
+                                                         : 0;
+            std::uint64_t shrunk = 0;
+            while (free < need && shrunk < shrinkable) {
+                const std::uint64_t want =
+                    std::min<std::uint64_t>(need - free, shrinkable - shrunk);
+                const auto freed = delivery->shrink_cache(want);
+                if (!freed) { break; }
+                shrunk += freed;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free < need) {
+                lend_up_to(need - free);
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free < need || !streams.borrow(std::size_t(n) * span_row) ||
+                (with_words && !words.borrow(words.bytes))) {
+                give_back_span();
+                (void)cudaGetLastError();
+                std::fprintf(
+                    stderr, "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
+                    n);
+                return false;
+            }
+        } catch (...) {
+            try { give_back_span(); } catch (...) {}
+            throw;
         }
         words_active = with_words ? words.bytes : words.baseline;
         return true;
@@ -802,6 +919,17 @@ struct Executor::Impl {
         streams.release();
         words.release();
         words_active = words.baseline;
+        const auto restore_buffer = [&](LoanableBuffer& buf, const char* what) {
+            while (!buf.restore()) {
+                const std::size_t missing = buf.missing();
+                if (!delivery || !delivery->shrink_cache(missing)) {
+                    throw DeviceMemoryExhausted(
+                        std::string("Mistral 5 Nano: cannot restore ") + what);
+                }
+            }
+        };
+        restore_buffer(logits, "logits");
+        restore_buffer(verification_trail, "the verification trail");
         delivery->grow_cache();
     }
 
@@ -1723,9 +1851,11 @@ struct Executor::Impl {
         }
         back(seq, seq.position + std::uint32_t(input.size()));
         const int n = int(input.size());
-        if (n > int(options.prefill_chunk) && span_borrow) {
-            const auto [piece, with_words] = span_that_fits(std::uint32_t(n));
-            if (piece < std::uint32_t(n) || !borrow_span(n, with_words)) {
+        const bool borrowed = n > int(options.prefill_chunk) && span_borrow;
+        if (borrowed) {
+            const auto [piece, with_words] =
+                span_that_fits(std::uint32_t(n), rows, first, verifies);
+            if (piece < std::uint32_t(n) || !borrow_span(n, with_words, rows, first, verifies)) {
                 const int step_tokens =
                     int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
                 if (piece < std::uint32_t(n)) {
@@ -1743,6 +1873,17 @@ struct Executor::Impl {
                 return;
             }
         }
+        struct SpanGuard {
+            Impl* self;
+            bool active;
+            ~SpanGuard() {
+                if (!active) { return; }
+                try { self->give_back_span(); }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr, "Mistral 5: failed to give back span: %s\n", e.what());
+                }
+            }
+        } span_guard{this, borrowed};
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1759,7 +1900,10 @@ struct Executor::Impl {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first), staged);
         }
-        if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
+        if (borrowed) {
+            span_guard.active = false;
+            give_back_span();
+        }
         seq.position += std::uint32_t(input.size());
     }
 
@@ -1820,6 +1964,12 @@ struct Executor::Impl {
     }
 
     void copy(const DeviceBuffer& src, DeviceBuffer& dst, std::size_t bytes, std::size_t from = 0) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void copy(const LoanableBuffer& src, DeviceBuffer& dst, std::size_t bytes,
+              std::size_t from = 0) {
         CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
                                    cudaMemcpyDeviceToDevice, stream));
     }
@@ -2024,6 +2174,7 @@ void Executor::reset(std::uint32_t slot) {
     auto& s    = impl_->sequences.at(slot);
     impl_->release(s);
     s.position = 0;
+    s.proposed = 0;
     s.items.clear();
     s.payloads.clear();
     s.next_image = 0;

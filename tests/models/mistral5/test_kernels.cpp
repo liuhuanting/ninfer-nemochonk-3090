@@ -5,6 +5,7 @@
 #include "models/mistral5/model.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
+#include "core/growable_region.h"
 #include "cuda_availability.h"
 #include "ops/coded_bf16.h"
 #include "ops/common/device_tier.h"
@@ -1521,6 +1522,76 @@ void prompt_span_borrow_math() {
            "prompt-span borrow: free memory beyond keep counts when the cache is all locked");
     expect(!prompt_span_borrow_fits(1, 100 * mib, 200 * mib, 0, 512 * mib),
            "prompt-span borrow: locked past the cache leaves nothing to borrow");
+
+    // Idle fixed-VA tail lending at late context (215K and 256K boundaries on RTX 3090).
+    const std::uint64_t keep = 512 * mib;
+    const std::uint64_t trail = 190 * mib;
+    const std::uint64_t logits_tail_1 = 126 * mib; // rows=1, first=0
+    const std::uint64_t full_span = 392 * mib;     // 288 MiB streams + 104 MiB words
+    const std::uint64_t tail_10054 = 282 * mib;    // ceil(10054 * 36864, 2 MiB) - 72 MiB
+    const std::uint64_t locked = 13932 * mib;
+    const std::uint64_t cache_215k = 14052 * mib;  // 120 MiB shrinkable at ~215K
+
+    // Exact-fit and just-short with loanable backing.
+    expect(prompt_span_borrow_fits(310 * mib, cache_215k, locked, keep, keep, trail),
+           "prompt-span borrow: exact fit with 190 MiB idle trail");
+    expect(!prompt_span_borrow_fits(310 * mib + 1, cache_215k, locked, keep, keep, trail),
+           "prompt-span borrow: just short past shrinkable + idle trail");
+    expect(prompt_span_loan_needed(full_span, cache_215k, locked, 513 * mib, keep) == 271 * mib,
+           "prompt-span loan: only the deficit past shrinkable + free-keep is lent");
+    expect(prompt_span_loan_needed(100 * mib, cache_215k, locked, 513 * mib, keep) == 0,
+           "prompt-span loan: no loan when shrinkable cache covers the borrow");
+    // 10,054-token tail at 215K with words (386 MiB) and without words (282 MiB).
+    expect(prompt_span_borrow_fits(tail_10054 + 104 * mib, cache_215k, locked, 513 * mib, keep,
+                                   trail + logits_tail_1),
+           "prompt-span borrow: 10054-token tail + words fits at 215K with idle loans");
+    expect(prompt_span_borrow_fits(tail_10054, cache_215k, locked, 513 * mib, keep, trail),
+           "prompt-span borrow: 10054-token tail streams fit at 215K with trail loan alone");
+    // 262,144-position boundary (cache shrunk to locked, 0 MiB shrinkable).
+    expect(prompt_span_borrow_fits(288 * mib, locked, locked, 513 * mib, keep,
+                                   trail + logits_tail_1),
+           "prompt-span borrow: 10240-token streams fit at 262144 with trail + logits loans");
+    expect(!prompt_span_borrow_fits(full_span, locked, locked, 513 * mib, keep,
+                                    trail + logits_tail_1),
+           "prompt-span borrow: words tail drops cleanly at 262144 while streams stay intact");
+    // Genuine low-memory fallback: free below keep counts as zero headroom; full logits busy.
+    expect(!prompt_span_borrow_fits(216 * mib, locked, locked, 473 * mib, keep, trail),
+           "prompt-span borrow: 8192-token streams refused when only 190 MiB trail is idle");
+    expect(prompt_span_borrow_fits(144 * mib, locked, locked, 473 * mib, keep, trail),
+           "prompt-span borrow: falls back to 6144-token span under low memory");
+    expect(!prompt_span_borrow_fits(72 * mib, locked, locked, 473 * mib, keep, 0),
+           "prompt-span borrow: zero headroom and zero loans falls back to single chunk");
+    // Fixed-VA release/reuse: unmapping the tail preserves VA and resident prefix bytes.
+    if (ninfer::vmm::granularity(0) != 0) {
+        ninfer::GrowableRegion region(16 * mib, {.device = 0});
+        expect(region.map(0, region.bytes()), "loanable test: initial map failed");
+        const std::size_t g = region.granule();
+        void* const va = region.data();
+        const unsigned char sentinel = 0x5A;
+        expect(cudaMemset(va, sentinel, g) == cudaSuccess, "loanable test: write sentinel failed");
+        region.unmap(g, region.bytes() - g);
+        expect(region.data() == va && region.mapped_bytes() == g,
+               "loanable test: unmap tail changed VA or resident prefix");
+        {
+            ninfer::GrowableRegion scratch(region.bytes() - g, {.device = 0});
+            expect(scratch.map(0, scratch.bytes()), "loanable test: reuse map failed");
+            expect(cudaMemset(scratch.data(), 0xA5, scratch.bytes()) == cudaSuccess,
+                   "loanable test: scratch write failed");
+        }
+        expect(region.map(0, region.bytes()), "loanable test: restore map failed");
+        expect(region.data() == va && region.mapped_bytes() == region.bytes(),
+               "loanable test: restore changed VA or mapped size");
+        unsigned char got = 0;
+        expect(cudaMemcpy(&got, va, 1, cudaMemcpyDeviceToHost) == cudaSuccess && got == sentinel,
+               "loanable test: resident prefix corrupted across lend/reuse/restore");
+        expect(cudaMemset(static_cast<unsigned char*>(va) + g, 0x3C, region.bytes() - g) ==
+                   cudaSuccess,
+               "loanable test: restored tail not writable");
+        unsigned char tail_got = 0;
+        expect(cudaMemcpy(&tail_got, static_cast<unsigned char*>(va) + region.bytes() - 1, 1,
+                          cudaMemcpyDeviceToHost) == cudaSuccess && tail_got == 0x3C,
+               "loanable test: restored tail readback mismatch");
+    }
 }
 
 int main() {
