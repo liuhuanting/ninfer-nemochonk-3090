@@ -186,6 +186,7 @@ struct HostCopies {
 // high), empty when not lent) hits in a narrow call only: a wide call, which routes half the
 // layer's experts or more, may take that bank back while its cached pairs run.
 __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int experts,
+                             std::uint32_t wide_min_pairs,
                              const void* const* tables, std::uintptr_t low, std::uintptr_t high,
                              const std::uintptr_t* lent, std::int32_t* cached,
                              std::int32_t* missing, std::int32_t* cached_experts,
@@ -209,7 +210,7 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         if (counts[e]) { atomicAdd(&routes, 1u); }
     }
     __syncthreads();
-    const bool wide = 2 * routes >= std::uint32_t(experts);
+    const bool wide = pairs >= wide_min_pairs && 2 * routes >= std::uint32_t(experts);
     const std::uintptr_t lent_low[2]{lent[0], lent[2]}, lent_high[2]{lent[1], lent[3]};
     const auto hit = [&](const void* entry) {
         const auto address = reinterpret_cast<std::uintptr_t>(entry);
@@ -563,8 +564,10 @@ struct ExpertDelivery::Impl {
     bool all_resident = false;
 
     // FXS full-duplex exclusive VRAM<->Host-RAM swap state (zero-lock 2-segment SLRU).
-    static constexpr std::size_t kFxsReserve       = 10;
-    static constexpr std::uint64_t kFxsPal1SlotBytes = 3276800ULL; // 3.125 MiB (PAL1 pair + single raw fallback)
+    static constexpr std::size_t kFxsReserve          = 10;
+    static constexpr std::uint32_t kFxsWideMinPairs   = 1024; // >= ~103 tokens before reclaiming lent banks
+    static constexpr std::uint64_t kFxsPal1SlotBytes  = 3276800ULL; // 3.125 MiB (PAL1 pair + single raw fallback)
+    std::vector<std::pair<std::size_t, std::int32_t>> fxs_evicted_ssd;
     FxsHostPool* fxs_host     = nullptr;
     std::size_t fxs_max_blobs = 0;
     cudaStream_t fxs_d2h      = nullptr;
@@ -1878,6 +1881,277 @@ struct ExpertDelivery::Impl {
         return out;
     }
 
+    // Re-hydrates SSD-only experts (evicted by shrink_cache during wide prefill or displaced by
+    // reclaim_bank) back into free VRAM slots in parallel batches (NVMe + multi-threaded PAL1).
+    // Caller holds `mutex` and device binding, and delivery is quiesced.
+    std::size_t fxs_rehydrate_vram(bool include_lent) {
+        if (!options.fxs || !files) { return 0; }
+        std::size_t avail_pers = 0;
+        for (const auto& pool : pools) {
+            const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+            if (pool.free.size() > keep) { avail_pers += pool.free.size() - keep; }
+        }
+        const std::size_t avail_lent = include_lent ? fxs_free_lent.size() : 0;
+        const std::size_t budget = avail_pers + avail_lent;
+        if (budget == 0) { return 0; }
+
+        std::vector<unsigned char> seen(layers.size() * std::size_t(max_experts), 0);
+        std::vector<std::pair<std::size_t, std::int32_t>> targets;
+        targets.reserve(budget);
+        const auto consider = [&](std::size_t li, std::int32_t e) {
+            const std::size_t key = li * std::size_t(max_experts) + std::size_t(e);
+            if (seen[key]) { return; }
+            const auto& layer = layers[li];
+            if (layer.slot_of[std::size_t(e)] >= 0 || layer.lent_of[std::size_t(e)] >= 0 ||
+                fxs_expert_in_host(li, e)) {
+                return;
+            }
+            const auto& blobs = layer.source.experts[std::size_t(e)];
+            if (std::any_of(blobs.begin(), blobs.end(),
+                            [](const ExpertBlob& b) { return b.extents.empty(); })) {
+                return;
+            }
+            seen[key] = 1;
+            targets.emplace_back(li, e);
+        };
+        for (const auto& [li, e] : fxs_evicted_ssd) { consider(li, e); }
+        std::vector<std::pair<std::size_t, std::int32_t>> remaining_evicted;
+        if (include_lent && targets.size() < budget) {
+            std::vector<std::tuple<std::uint64_t, std::size_t, std::int32_t>> rest;
+            for (std::size_t li = 0; li < layers.size(); ++li) {
+                for (std::size_t e = 0; e < layers[li].source.experts.size(); ++e) {
+                    const std::size_t key = li * std::size_t(max_experts) + e;
+                    if (seen[key]) { continue; }
+                    if (layers[li].slot_of[e] >= 0 || layers[li].lent_of[e] >= 0 ||
+                        fxs_expert_in_host(li, std::int32_t(e))) {
+                        continue;
+                    }
+                    rest.emplace_back(layers[li].total[e], li, std::int32_t(e));
+                }
+            }
+            std::stable_sort(rest.begin(), rest.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            for (const auto& [cnt, li, e] : rest) {
+                if (targets.size() >= budget) { break; }
+                consider(li, e);
+            }
+        }
+        if (targets.empty()) {
+            fxs_evicted_ssd.clear();
+            return 0;
+        }
+        if (targets.size() > budget) {
+            for (std::size_t i = budget; i < targets.size(); ++i) {
+                remaining_evicted.push_back(targets[i]);
+            }
+            targets.resize(budget);
+        }
+        fxs_evicted_ssd = std::move(remaining_evicted);
+
+        ExpertDeliveryStats delta;
+        std::size_t restored = 0;
+        if (options.fxs_pal1_vram && fxs_stage) {
+            constexpr std::size_t kBatch = 16;
+            struct EncodedItem {
+                bool ok = false;
+                std::size_t li = 0;
+                std::int32_t e = -1;
+                std::uint64_t len[2]{}, pal[2]{}, off1 = 0, total = 0;
+                bool use_raw[2]{};
+            };
+            const std::size_t max_raw0 = fxs_raw_buf[0].size(), max_raw1 = fxs_raw_buf[1].size();
+            const std::size_t max_wire0 = fxs_wire_buf[0].size(), max_wire1 = fxs_wire_buf[1].size();
+            std::vector<std::uint8_t> raw_pool(kBatch * (max_raw0 + max_raw1));
+            std::vector<std::uint8_t> wire_pool(kBatch * (max_wire0 + max_wire1));
+            auto raw_at = [&](std::size_t i, std::size_t b) {
+                return raw_pool.data() + i * (max_raw0 + max_raw1) + (b ? max_raw0 : 0);
+            };
+            auto wire_at = [&](std::size_t i, std::size_t b) {
+                return wire_pool.data() + i * (max_wire0 + max_wire1) + (b ? max_wire0 : 0);
+            };
+            for (std::size_t base = 0; base < targets.size(); base += kBatch) {
+                const std::size_t cnt = std::min(kBatch, targets.size() - base);
+                std::vector<FileRead> reads;
+                reads.reserve(cnt * 4);
+                for (std::size_t i = 0; i < cnt; ++i) {
+                    const auto [li, e] = targets[base + i];
+                    const auto& blobs = layers[li].source.experts[std::size_t(e)];
+                    for (std::size_t b = 0; b < 2; ++b) {
+                        std::uint64_t at = 0;
+                        for (const auto& ex : blobs[b].extents) {
+                            reads.push_back({ex.file, ex.offset,
+                                             {raw_at(i, b) + at, std::size_t(ex.bytes)}});
+                            at += ex.bytes;
+                            delta.read_bytes += ex.bytes;
+                        }
+                    }
+                }
+                read_now(reads);
+                std::vector<EncodedItem> items(cnt);
+                const std::size_t workers = std::min<std::size_t>(4, cnt);
+                auto encode_slice = [&](std::size_t tid) {
+                    for (std::size_t i = tid; i < cnt; i += workers) {
+                        const auto [li, e] = targets[base + i];
+                        const auto& blobs = layers[li].source.experts[std::size_t(e)];
+                        auto& it = items[i];
+                        it.li = li;
+                        it.e  = e;
+                        for (std::size_t b = 0; b < 2; ++b) {
+                            const auto rb = std::uint32_t(blobs[b].bytes);
+                            bool keep_raw = !mxfp4_pal2_codable(rb);
+                            std::uint32_t enc = 0;
+                            if (!keep_raw) {
+                                enc = mxfp4_pal1_encode(raw_at(i, b), rb, wire_at(i, b));
+                                const auto hdr =
+                                    enc ? mxfp4_pal1_header_fast(wire_at(i, b), enc, rb)
+                                        : std::optional<Mxfp4Pal1Header>{};
+                                if (!hdr || (hdr->flags & kMxfp4Pal1FlagRaw) != 0 || enc >= rb) {
+                                    keep_raw = true;
+                                }
+                            }
+                            it.use_raw[b] = keep_raw;
+                            it.len[b]     = keep_raw ? rb : enc;
+                            it.pal[b]     = keep_raw ? 0 : enc;
+                        }
+                        it.off1  = aligned(it.len[0]);
+                        it.total = it.off1 + it.len[1];
+                        it.ok    = true;
+                    }
+                };
+                if (workers > 1) {
+                    std::vector<std::jthread> ths;
+                    ths.reserve(workers - 1);
+                    for (std::size_t t = 1; t < workers; ++t) { ths.emplace_back(encode_slice, t); }
+                    encode_slice(0);
+                } else {
+                    encode_slice(0);
+                }
+                for (std::size_t i = 0; i < cnt; ++i) {
+                    const auto& it = items[i];
+                    if (!it.ok) { continue; }
+                    auto& pool = pool_of(it.li);
+                    const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+                    bool dst_is_lent = false;
+                    std::int32_t dst_idx = -1;
+                    if (pool.free.size() > keep) {
+                        dst_idx = pool.free.back();
+                        pool.free.pop_back();
+                    } else if (include_lent && !fxs_free_lent.empty()) {
+                        dst_is_lent = true;
+                        dst_idx = fxs_free_lent.back();
+                        fxs_free_lent.pop_back();
+                    } else {
+                        continue;
+                    }
+                    const std::uint64_t slot_cap = dst_is_lent ? slot_bytes : pool.slot_bytes;
+                    if (it.total > slot_cap) {
+                        fxs_push_free_vram(dst_is_lent, dst_idx);
+                        continue;
+                    }
+                    const int sidx = fxs_stage_idx;
+                    fxs_stage_idx  = 1 - fxs_stage_idx;
+                    CUDA_CHECK(ninfer::wait_for_event(fxs_staged[sidx]));
+                    auto* stg = static_cast<std::byte*>(fxs_stage->data()) +
+                                std::uint64_t(sidx) * fxs_stage_half;
+                    std::memcpy(stg, it.use_raw[0] ? raw_at(i, 0) : wire_at(i, 0),
+                                std::size_t(it.len[0]));
+                    std::memcpy(stg + it.off1, it.use_raw[1] ? raw_at(i, 1) : wire_at(i, 1),
+                                std::size_t(it.len[1]));
+                    std::byte* dst_base = dst_is_lent ? lent_base(dst_idx) : slot_base(dst_idx);
+                    transfer(copies, dst_base, stg, std::size_t(it.total), cudaMemcpyHostToDevice);
+                    record(fxs_staged[sidx], copies);
+                    delta.copied_bytes += it.total;
+                    auto& dst_off = dst_is_lent ? lent_slots[std::size_t(dst_idx)].blob_offset
+                                                : slots[std::size_t(dst_idx)].blob_offset;
+                    auto& dst_pal = dst_is_lent ? lent_slots[std::size_t(dst_idx)].pal_bytes
+                                                : slots[std::size_t(dst_idx)].pal_bytes;
+                    auto& dst_len = dst_is_lent ? lent_slots[std::size_t(dst_idx)].stored_bytes
+                                                : slots[std::size_t(dst_idx)].stored_bytes;
+                    auto& dst_wr  = dst_is_lent ? lent_slots[std::size_t(dst_idx)].written
+                                                : slots[std::size_t(dst_idx)].written;
+                    dst_off[0] = 0;
+                    dst_off[1] = it.off1;
+                    dst_pal[0] = it.pal[0];
+                    dst_pal[1] = it.pal[1];
+                    dst_len[0] = it.len[0];
+                    dst_len[1] = it.len[1];
+                    dst_wr[0]  = it.len[0];
+                    dst_wr[1]  = it.len[1];
+                    if (!dst_is_lent) {
+                        occupy(dst_idx, it.li, it.e, false);
+                        point_slot(it.li, it.e, dst_idx);
+                        ++delta.admissions;
+                        slru_push_seg(fxs_uid(false, dst_idx), 2);
+                    } else {
+                        point_lent(it.li, it.e, dst_idx);
+                        ++delta.lent_admissions;
+                        slru_push_seg(fxs_uid(true, dst_idx), 1);
+                    }
+                    ++restored;
+                }
+            }
+        } else {
+            for (const auto& [li, e] : targets) {
+                auto& pool = pool_of(li);
+                const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+                bool dst_is_lent = false;
+                std::int32_t dst_idx = -1;
+                if (pool.free.size() > keep) {
+                    dst_idx = pool.free.back();
+                    pool.free.pop_back();
+                } else if (include_lent && !fxs_free_lent.empty()) {
+                    dst_is_lent = true;
+                    dst_idx = fxs_free_lent.back();
+                    fxs_free_lent.pop_back();
+                } else {
+                    continue;
+                }
+                const auto& blobs = layers[li].source.experts[std::size_t(e)];
+                std::byte* dst_base = dst_is_lent ? lent_base(dst_idx) : slot_base(dst_idx);
+                auto& dst_off = dst_is_lent ? lent_slots[std::size_t(dst_idx)].blob_offset
+                                            : slots[std::size_t(dst_idx)].blob_offset;
+                auto& dst_pal = dst_is_lent ? lent_slots[std::size_t(dst_idx)].pal_bytes
+                                            : slots[std::size_t(dst_idx)].pal_bytes;
+                auto& dst_len = dst_is_lent ? lent_slots[std::size_t(dst_idx)].stored_bytes
+                                            : slots[std::size_t(dst_idx)].stored_bytes;
+                auto& dst_wr  = dst_is_lent ? lent_slots[std::size_t(dst_idx)].written
+                                            : slots[std::size_t(dst_idx)].written;
+                dst_off = dst_is_lent ? slot_offset : pool.offset;
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    const auto& blob = blobs[b];
+                    dst_pal[b] = blob.pal2_bytes;
+                    dst_len[b] = blob.pal2_bytes ? blob.pal2_bytes : blob.bytes;
+                    add_piece(dst_base + dst_off[b], blob, tier_key_of(li, e, b));
+                    dst_wr[b] = dst_len[b];
+                }
+                if (!dst_is_lent) {
+                    occupy(dst_idx, li, e, false);
+                    point_slot(li, e, dst_idx);
+                    ++delta.admissions;
+                    slru_push_seg(fxs_uid(false, dst_idx), 2);
+                } else {
+                    point_lent(li, e, dst_idx);
+                    ++delta.lent_admissions;
+                    slru_push_seg(fxs_uid(true, dst_idx), 1);
+                }
+                ++restored;
+            }
+            flush_pieces(delta, copies);
+        }
+        if (ranges_dirty) {
+            transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                     cudaMemcpyHostToDevice);
+            ranges_dirty = false;
+        }
+        upload_tables();
+        finish(copies);
+        slru_balance();
+        set_free();
+        counters = counters + delta;
+        return restored;
+    }
+
     void fxs_log_residency() const {
         std::size_t tot_vram = 0, tot_cache = 0, tot_lent = 0, tot_host = 0, tot_both = 0,
                     tot_ssd = 0, tot_all = 0;
@@ -3152,7 +3426,9 @@ struct ExpertDelivery::Impl {
         delta.routes = routes;
         if (prompting)
             layer.last_prompt.assign(call_count.begin(), call_count.begin() + experts);
-        const bool wide = 2 * routes >= std::uint32_t(experts);
+        const bool wide =
+            request.width >= (options.fxs ? kFxsWideMinPairs : 0u) &&
+            2 * routes >= std::uint32_t(experts);
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
@@ -3989,6 +4265,8 @@ struct ExpertDelivery::Impl {
                             }
                             fxs_d2h_pending.push_back(pend);
                             ++delta.fxs_swaps;
+                        } else {
+                            fxs_evicted_ssd.emplace_back(vl, ve);
                         }
                     }
                 }
@@ -4150,7 +4428,8 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         copies.bytes[0] = pairs * 4;
     }
     split_routes<<<1, 1024, std::size_t(experts) * 4, stream>>>(
-        ids, pairs, experts, static_cast<const void* const*>(layer.tables.p), low,
+        ids, pairs, experts, p.options.fxs ? Impl::kFxsWideMinPairs : 0u,
+        static_cast<const void* const*>(layer.tables.p), low,
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
         p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
@@ -4214,6 +4493,33 @@ void ExpertDelivery::prompt_phase(bool active) {
 std::size_t ExpertDelivery::idle_rebalance() {
     auto& p = *impl_;
     prompt_phase(false);
+    if (p.options.fxs) {
+        if (!p.files || p.released || p.all_resident) { return 0; }
+        drain();
+        DeviceBinding bind(p.rank.device);
+        std::lock_guard lock(p.mutex);
+        bool lent_any = false;
+        if (p.per_bank > 0) {
+            for (std::size_t b = 0; b < p.banks.size(); ++b) {
+                if (!p.bank_lent[b]) {
+                    p.lend_bank(int(b), /*lock_mutex=*/false);
+                    lent_any = true;
+                }
+            }
+            if (lent_any) { p.quiet_passes = 2; }
+        }
+        const std::size_t restored = p.fxs_rehydrate_vram(/*include_lent=*/true);
+        if (lent_any && restored == 0) {
+            if (p.ranges_dirty) {
+                p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(), p.host_ranges->size(),
+                           cudaMemcpyHostToDevice);
+                p.ranges_dirty = false;
+            }
+            p.upload_tables();
+            p.finish(p.copies);
+        }
+        return restored;
+    }
     if (!p.options.lock_primed || !p.options.tier.cost_aware || !p.files) return 0;
     drain();
     std::lock_guard lock(p.mutex);
@@ -4426,6 +4732,7 @@ void ExpertDelivery::invalidate() {
     if (p.options.fxs) {
         p.slru_reset();
         p.fxs_free_lent.clear();
+        p.fxs_evicted_ssd.clear();
     }
     p.ahead.bank = -1;
     for (auto& bank : p.bank_state) {
@@ -4880,6 +5187,9 @@ std::uint64_t ExpertDelivery::grow_cache() {
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     std::uint64_t grew = p.grow();
+    if (p.options.fxs && grew > 0 && !p.fxs_evicted_ssd.empty()) {
+        (void)p.fxs_rehydrate_vram(/*include_lent=*/false);
+    }
     if (p.rans_tier.growable &&
         p.rans_tier.growable.mapped_bytes() < p.tier_arena.capacity()) {
         std::size_t free = 0, total = 0;
