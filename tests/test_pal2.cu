@@ -182,7 +182,7 @@ void test_cpu_parity(const std::vector<std::uint8_t>& raw, const std::vector<std
                      const char* label) {
     Rng rng{12345};
     auto rand_vec = [&](int n) {
-        std::vector<float> v(std::size_t(n));
+        std::vector<float> v(static_cast<std::size_t>(n));
         for (float& f : v) {
             const float x = (float(int(rng.next() % 2001) - 1000) / 500.0f);
             // Round inputs to BF16 like the runtime does.
@@ -255,7 +255,7 @@ std::vector<std::vector<std::uint8_t>> load_real_blobs() {
     std::size_t fallbacks = 0;
     for (const auto& path : paths) {
         std::ifstream in(path, std::ios::binary | std::ios::ate);
-        std::vector<std::uint8_t> raw(std::size_t(in.tellg()));
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(in.tellg()));
         if (raw.size() != kRawBytes) { continue; }
         in.seekg(0);
         in.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
@@ -325,11 +325,11 @@ int test_gpu_parity(const std::vector<std::pair<std::vector<std::uint8_t>, std::
     Rng rng{777};
     auto check_call = [&](int n, bool sparse, bool grouped, bool mixed) {
         const int pairs = n * m5::selected;
-        std::vector<int> ids(std::size_t(pairs));
+        std::vector<int> ids(static_cast<std::size_t>(pairs));
         for (int p = 0; p < pairs; ++p) {
             ids[std::size_t(p)] = (p % 3 == 0 && p > 0) ? ids[std::size_t(p - 1)] : int(rng.next() % kExperts);
         }
-        std::vector<__nv_bfloat16> h_in(std::size_t(n) * m5::latent);
+        std::vector<__nv_bfloat16> h_in(static_cast<std::size_t>(n) * m5::latent);
         for (auto& v : h_in) { v = __float2bfloat16_rn(float(int(rng.next() % 1001) - 500) / 250.0f); }
 
         DeviceBuffer d_ids(ids.size() * sizeof(int));
