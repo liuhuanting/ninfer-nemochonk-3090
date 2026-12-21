@@ -199,6 +199,8 @@ struct Executor::Impl {
     DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, indices;
     FixedWorkspace streams;
     DeviceBuffer weights, branch, routing;
+    DeviceBuffer fused_flags; // a fused narrow call's arrived/done counters (kernels.h)
+    bool fused_narrow = true; // NINFER_NO_FUSED_NARROW keeps a stage's two launches
     BufferView scratch, scores, top, router;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
@@ -212,6 +214,7 @@ struct Executor::Impl {
         cudaStream_t stream = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        DeviceBuffer fused_flags; // its fused narrow call's counters, as rank 0's
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
@@ -326,6 +329,7 @@ struct Executor::Impl {
           growing(!m.banks.empty() && !options.expert_cache_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
+        fused_narrow = std::getenv("NINFER_NO_FUSED_NARROW") == nullptr;
         if (options.trail_rows) {
             verification_trail = DeviceBuffer(std::size_t(options.trail_rows) * recurrent_bytes());
             memory.trail_bytes = verification_trail.bytes;
@@ -441,6 +445,8 @@ struct Executor::Impl {
             top    = {arena_base + top_off, top_bytes};
         }
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
+        reserve(fused_flags, 2 * kernels::fused_max_pairs * sizeof(int));
+        fused_flags.fill();
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
@@ -528,6 +534,8 @@ struct Executor::Impl {
                 peer.local        = DeviceBuffer(n * selected * sizeof(int));
                 peer.intermediate = DeviceBuffer(n * selected * width * sizeof(B));
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes(int(n)));
+                peer.fused_flags  = DeviceBuffer(2 * kernels::fused_max_pairs * sizeof(int));
+                peer.fused_flags.fill();
             }
         }
         if (growing) {
@@ -1268,23 +1276,27 @@ struct Executor::Impl {
         }
     }
 
+    int* fused_counters() {
+        return fused_narrow ? static_cast<int*>(fused_flags.p) : nullptr;
+    }
+
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
     // number): a narrow call's in two stages around the transfer of the missing experts.
     static void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
-                              void* workspace, int n, cudaStream_t on) {
+                              void* workspace, int n, cudaStream_t on, int* fused_counters) {
         const auto table     = from.tables(l.bank);
         const auto pal2_mask = from.pal2_mask(l.bank);
         if (narrow(n)) {
             kernels::narrow_experts(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                    on, false, pal2_mask);
+                                    on, false, pal2_mask, fused_counters);
             from.await(on);
             kernels::narrow_experts(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                    on, true, pal2_mask);
+                                    on, true, pal2_mask, fused_counters);
         } else {
             from.await(on);
             kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,
-                                     n, on, pal2_mask);
+                                     n, on, pal2_mask, fused_counters);
         }
     }
 
@@ -1310,7 +1322,8 @@ struct Executor::Impl {
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
-                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream,
+                          fused_narrow ? static_cast<int*>(peer.fused_flags.p) : nullptr);
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
     }
@@ -1359,14 +1372,15 @@ struct Executor::Impl {
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * selected * width;
         if (!delivery) {
-            kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream);
+            kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream,
+                         fused_counters());
             linear(l.expand, sum, routed, hidden, latent, n);
             return;
         }
         // A narrow call's experts at hand run while the others arrive or the CPU computes them.
         held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
                       ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                      products, routing.p, n, stream);
+                      products, routing.p, n, stream, fused_counters());
         finish_delivery(l, sum, routed, products, n);
     }
 
@@ -1403,7 +1417,7 @@ struct Executor::Impl {
         const auto* ids = static_cast<const int*>(indices.p);
         held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
                       ranges.empty() ? ids : static_cast<const int*>(local.p), b.down, b.tmp,
-                      b.products, routing.p, n, stream);
+                      b.products, routing.p, n, stream, fused_counters());
         std::swap(stream, side.stream);
     }
 

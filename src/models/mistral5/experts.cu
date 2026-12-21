@@ -498,11 +498,15 @@ __global__ void __launch_bounds__(128)
 // FP32 sums of their own for each pair, which end in one fixed tree; it loads the codes of kAhead
 // blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
 // each sum one fused operation a column.
-template <int K, int N, bool Up, int Tile = 32, int KAhead = 8>
-__global__ void __launch_bounds__(Tile * 4)
-    narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
-                  const B* __restrict__ x, B* __restrict__ y,
-                  const std::uint32_t* __restrict__ pal2_mask) {
+// FUSED: 0 a plain call; 1 the up half of fused_narrow_kernel (signals `arrived` when done); 2
+// its down half (waits on `arrived`, then counts `done` and the last tile resets both flags).
+template <int K, int N, bool Up, int Tile, int KAhead, int FUSED>
+__device__ __forceinline__ void narrow_body(Weight base, const void* const* table, int count,
+                                            const int* __restrict__ ids,
+                                            const B* __restrict__ x, B* __restrict__ y,
+                                            const std::uint32_t* __restrict__ pal2_mask, int pair,
+                                            int tile_block, int pairs, int* arrived, int* finished,
+                                            int up_tiles, int down_tiles) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = KAhead, kTile = Tile;
     constexpr int kThreads = kTile * 4, kTogether = 2;
     // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory.
@@ -516,11 +520,21 @@ __global__ void __launch_bounds__(Tile * 4)
     __shared__ __align__(16) B xs[kTogether][K];
     __shared__ __align__(16) unsigned char staged[kTile / 8][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
-    const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
+    const int tid = threadIdx.x, e = ids[pair];
     if (e < 0) { return; }
     bool seen = false;
     for (int q = tid; q < pair; q += kThreads) { seen |= ids[q] == e; }
     if (__syncthreads_or(seen)) { return; } // an earlier pair's block computes this one
+    if constexpr (FUSED == 2) {
+        // The pair's up tiles signal `arrived` after a release fence; spin (with backoff) for
+        // all of them, then acquire. Only the computing blocks wait: an earlier pair's blocks
+        // do this pair's work too, and they signal every pair they compute.
+        if (tid == 0) {
+            while (atomicAdd(&arrived[pair], 0) < up_tiles) { __nanosleep(64); }
+            __threadfence();
+        }
+        __syncthreads();
+    }
     if (tid < 32) {
         int c = 0;
         for (int first = pair; first < pairs; first += 32) {
@@ -534,7 +548,7 @@ __global__ void __launch_bounds__(Tile * 4)
     }
     __syncthreads();
     const int warp = tid >> 5, lane = tid & 31, own = (tid >> 2) & 7;
-    const int row0 = blockIdx.x * kTile, row = row0 + (tid >> 2), quarter = tid & 3;
+    const int row0 = tile_block * kTile, row = row0 + (tid >> 2), quarter = tid & 3;
     const auto* expert_base =
         table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
               : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
@@ -702,6 +716,65 @@ __global__ void __launch_bounds__(Tile * 4)
         }
         __syncthreads(); // the next pairs' inputs replace these
     }
+    if constexpr (FUSED == 1) {
+        __syncthreads(); // every member's rows of this tile are stored
+        if (tid == 0) {
+            __threadfence(); // release them before the flags
+            for (int i = 0; i < members; ++i) { atomicAdd(&arrived[list[i]], 1); }
+        }
+    } else if constexpr (FUSED == 2) {
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            // The last down tile of a pair clears both of its flags, so the counters are zero
+            // for the next launch (a captured graph replays this kernel on them).
+            for (int i = 0; i < members; ++i) {
+                const int m = list[i];
+                if (atomicAdd(&finished[m], 1) == down_tiles - 1) {
+                    atomicExch(&arrived[m], 0);
+                    atomicExch(&finished[m], 0);
+                }
+            }
+        }
+    }
+}
+
+template <int K, int N, bool Up, int Tile = 32, int KAhead = 8>
+__global__ void __launch_bounds__(Tile * 4)
+    narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
+                  const B* __restrict__ x, B* __restrict__ y,
+                  const std::uint32_t* __restrict__ pal2_mask) {
+    narrow_body<K, N, Up, Tile, KAhead, 0>(base, table, count, ids, x, y, pal2_mask, blockIdx.y,
+                                           blockIdx.x, int(gridDim.y), nullptr, nullptr, 0, 0);
+}
+
+// One launch a stage: blocks [pair 0's up tiles, pair 0's down tiles, pair 1's, ...]. A down
+// block waits for its pair's up tiles on `counters` (`arrived` at counters[p], `done` at
+// counters[fused_max_pairs + p], both zero between launches) instead of a kernel boundary, so a
+// pair's down products start as soon as its own up products land. Blocks issue in order, so a
+// waiting down block's up blocks are already running; and with no cooperative launch the kernel
+// stays capturable in a CUDA Graph. The intermediate keeps its exact BF16 write and
+// expert_relu2() rounding: the bodies are narrow_kernel's, unchanged.
+__global__ void __launch_bounds__(128)
+    fused_narrow_kernel(Weight w1, Weight w2, const void* const* table, int count,
+                        const int* __restrict__ ids, const B* __restrict__ input,
+                        B* __restrict__ intermediate, B* __restrict__ products,
+                        const std::uint32_t* __restrict__ pal2_mask, int* __restrict__ counters,
+                        int pairs) {
+    constexpr int kUpTiles = width / 32, kDownTiles = latent / 32;
+    constexpr int kSegment = kUpTiles + kDownTiles;
+    const int pair = blockIdx.x / kSegment, within = blockIdx.x % kSegment;
+    int* arrived  = counters;
+    int* finished = counters + fused_max_pairs;
+    if (within < kUpTiles) {
+        narrow_body<latent, width, true, 32, 8, 1>(w1, table, count, ids, input, intermediate,
+                                                   pal2_mask, pair, within, pairs, arrived, finished,
+                                                   kUpTiles, kDownTiles);
+    } else {
+        narrow_body<width, latent, false, 32, 16, 2>(w2, table, count, ids, intermediate, products,
+                                                     pal2_mask, pair, within - kUpTiles, pairs,
+                                                     arrived, finished, kUpTiles, kDownTiles);
+    }
 }
 
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
@@ -799,7 +872,18 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse_stage, const std::uint32_t* pal2_mask) {
+                    bool sparse_stage, const std::uint32_t* pal2_mask, int* fused_counters) {
+    // One flag-wait launch for the stage's up and down products (the fused down half keeps the
+    // resident stage's 32-row tile, also for a sparse stage). Without counters (or past
+    // fused_max_pairs pairs) the two launches below run exactly as before.
+    if (fused_counters && n * selected <= fused_max_pairs) {
+        constexpr int segment = width / 32 + latent / 32;
+        fused_narrow_kernel<<<n * selected * segment, 128, 0, stream>>>(
+            l.w1, l.w2, table, count, ids, input, intermediate, products, pal2_mask,
+            fused_counters, n * selected);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     // The down products (K = width, 128 steps) stage 16 blocks at a time (8 rounds a row); the up
     // products keep 8 (K = latent is 24 steps, which 16 does not divide).
     narrow_kernel<latent, width, true>

@@ -738,6 +738,65 @@ void combine_cpu_rows() {
            "combine with the CPU flag down differs from plain combine");
 }
 
+// The flag-wait fused narrow call gives the two-kernel call's rows bit for bit -- twice in a
+// row on the same counters, which reset themselves as a captured graph's replay needs -- with
+// experts repeated across tokens and pairs left to another stage (an ID of -1, whose rows keep
+// the sentinel both ways). A sparse stage fuses too.
+void fused_narrow() {
+    constexpr int bytes = latent * width / 32 * 17;
+    const int used = 6;
+    Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
+    for (auto* u : {&up, &down}) {
+        for (std::size_t i = 0; i < u->host.size(); ++i) {
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+        }
+        u->upload();
+    }
+    Layer layer{};
+    layer.w1 = up.p();
+    layer.w2 = down.p();
+    Array<int> counters(2 * k::fused_max_pairs);
+    counters.upload(); // zero, as the executor keeps them
+    const auto run = [&](int n, bool sparse) {
+        const int pairs = n * selected;
+        Array<int> ids(pairs);
+        Array<B> x(n * latent), mid_a(pairs * width), mid_b(pairs * width), y_a(pairs * latent),
+            y_b(pairs * latent);
+        for (int p = 0; p < pairs; ++p) { ids[p] = p % 5 == 4 ? -1 : (p / 3) % used; }
+        ids.upload();
+        x.random();
+        const auto sentinel = [](Array<B>& a) {
+            for (auto& v : a.host) { v = B(-7.25f); }
+            a.upload();
+        };
+        sentinel(mid_a);
+        sentinel(y_a);
+        k::narrow_experts(layer, nullptr, experts, ids.p(), x.p(), mid_a.p(), y_a.p(), n, nullptr,
+                          sparse);
+        mid_a.load();
+        y_a.load();
+        for (int again = 0; again < 2; ++again) {
+            sentinel(mid_b);
+            sentinel(y_b);
+            k::narrow_experts(layer, nullptr, experts, ids.p(), x.p(), mid_b.p(), y_b.p(), n,
+                              nullptr, sparse, nullptr, counters.p());
+            mid_b.load();
+            y_b.load();
+            expect(std::memcmp(mid_a.host.data(), mid_b.host.data(), mid_a.device.bytes) == 0,
+                   "fused narrow up products differ from the two-kernel call's");
+            expect(std::memcmp(y_a.host.data(), y_b.host.data(), y_a.device.bytes) == 0,
+                   "fused narrow down products differ from the two-kernel call's");
+            counters.load();
+            expect(std::all_of(counters.host.begin(), counters.host.end(),
+                               [](int v) { return v == 0; }),
+                   "fused narrow counters are not back to zero");
+        }
+    };
+    run(2, false);
+    run(1, true);
+    run(4, false);
+}
+
 // The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
 // a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
 // kernel's FP16 products).
@@ -1467,6 +1526,7 @@ int main() {
         routing();
         selection_parity();
         combine_cpu_rows();
+        fused_narrow();
         products(1, selected);
         products(6, 14);
         products(190, 14);

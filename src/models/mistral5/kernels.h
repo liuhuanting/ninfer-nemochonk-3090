@@ -25,6 +25,9 @@ inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache
 // Calls of this many pairs or more group them by expert, of this many tokens or more run the
 // recurrent mixer in spans.
 inline constexpr int grouped_pairs = 160, span_tokens = 96;
+// The pairs a fused narrow call's flags cover (every narrow call has fewer): a caller that fuses
+// keeps 2 * fused_max_pairs ints, zero between launches -- `arrived` then `done` (experts.cu).
+inline constexpr int fused_max_pairs = grouped_pairs;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -72,18 +75,20 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream);
+         cudaStream_t stream, int* fused_counters = nullptr);
 std::size_t expert_workspace_bytes(int n);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse = false, const std::uint32_t* pal2_mask = nullptr);
+                    bool sparse = false, const std::uint32_t* pal2_mask = nullptr,
+                    int* fused_counters = nullptr);
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr);
+                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr,
+                     int* fused_counters = nullptr);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  cudaStream_t stream);

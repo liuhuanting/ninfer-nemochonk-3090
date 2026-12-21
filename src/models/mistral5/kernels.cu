@@ -797,20 +797,21 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream) {
-    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, stream);
+         cudaStream_t stream, int* fused_counters) {
+    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, stream,
+                    nullptr, fused_counters);
     combine(l, products, weights, result, n, stream);
 }
 
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream, const std::uint32_t* pal2_mask) {
+                     cudaStream_t stream, const std::uint32_t* pal2_mask, int* fused_counters) {
     if (n * selected >= grouped_pairs) {
         grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream,
                         pal2_mask);
     } else {
         narrow_experts(l, table, count, ids, input, intermediate, products, n, stream, false,
-                       pal2_mask);
+                       pal2_mask, fused_counters);
     }
 }
 
