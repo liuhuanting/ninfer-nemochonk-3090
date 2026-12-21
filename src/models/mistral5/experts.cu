@@ -658,7 +658,9 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
                     pal_esc_pos         = pal2_pref[rel] + __popc(word & ((1u << sh) - 1u));
                 }
             }
-#pragma unroll
+            // Unrolled by two only: at kAhead 16 a full unroll takes the down kernel to 253
+            // registers (two blocks an SM, from three at 164) in staged-load live ranges.
+#pragma unroll 2
             for (int i = 0; i < kAhead; ++i) {
                 const int at = pal.active
                                    ? (i * 16 + 4 * quarter + int(pal.nib_align))
