@@ -130,7 +130,7 @@ public:
 
     std::uint64_t image_stable_bytes(std::uint32_t) const { return 0; }
 
-    std::uint32_t take_image_floor(std::uint32_t) { return 0; }
+    std::uint32_t take_image_floor(std::uint32_t seq);
 
     Snapshot save_image(std::uint32_t seq, const Snapshot* at, std::span<std::byte* const> pages,
                         std::size_t page_bytes, std::size_t first_page = 0);

@@ -510,7 +510,36 @@ public:
         const std::size_t first          = held.size();
         const std::uint64_t shared_bytes = std::uint64_t(first) * kPageBytes;
         ++demand_;
-        if (!make_room(page_rounded(bytes) - shared_bytes, admission)) { return std::nullopt; }
+        const auto is_private_continuation = [](PrefixReusePath p) {
+            return p == PrefixReusePath::PrivateEndpoint || p == PrefixReusePath::PrivateTurnClosure;
+        };
+        const auto can_supersede = [&](const Image& candidate,
+                                       const std::function<bool(const Vote*)>& vote_dropped) {
+            if (admission != ImageAdmission::BestEffort || !is_private_continuation(path) ||
+                !is_private_continuation(candidate.path) || candidate.pages.empty() ||
+                !candidate.anchor || candidate.anchor.use_count() != 1 ||
+                candidate.media != media || candidate.tokens.size() >= tokens.size() ||
+                !std::equal(candidate.tokens.begin(), candidate.tokens.end(), tokens.begin())) {
+                return false;
+            }
+            // Count live votes on this anchor excluding votes kept alive solely by cold victims
+            // that Pass 1 of make_room() is already evicting (e.g. a sibling endpoint from the
+            // same retire() call).
+            std::size_t active = 0;
+            for (const auto& weak : candidate.anchor->branches) {
+                if (const auto vote = weak.lock();
+                    vote && !vote_dropped(vote.get()) && age(candidate, vote->used) == 0) {
+                    ++active;
+                }
+            }
+            if (active > 1) { return false; }
+            return std::ranges::any_of(lineage.votes, [&](const auto& vote) {
+                return vote && vote->anchor.lock() == candidate.anchor;
+            });
+        };
+        if (!make_room(page_rounded(bytes) - shared_bytes, admission, can_supersede)) {
+            return std::nullopt;
+        }
         Image image;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
@@ -1138,7 +1167,10 @@ private:
     // Before admitting a speculative save, ensure cold victims alone suffice. Count a page
     // only when the last owner would release it, including pages held by the incoming branch.
     // A restore already has a reader and may displace a hot image when necessary.
-    bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required) {
+    bool make_room(
+        std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required,
+        const std::function<bool(const Image&, const std::function<bool(const Vote*)>&)>&
+            can_supersede = {}) {
         if (bytes > host_budget_) { return false; }
         collect_lent();
         if (host_used_ + bytes <= host_budget_) { return true; }
@@ -1157,14 +1189,52 @@ private:
         std::unordered_map<const std::byte*, long> owners;
         std::uint64_t available = host_budget_ - host_used_;
         std::size_t count = 0;
-        while (available < bytes) {
-            if (count == order.size()) { return false; }
+        while (available < bytes && count < order.size()) {
             for (const Page& page : images_[order[count++]].pages) {
                 if (page.use_count() == 1 || ++owners[page.get()] == page.use_count()) {
                     available += kPageBytes;
                 }
             }
         }
+        if (available < bytes && admission == ImageAdmission::BestEffort && can_supersede) {
+            // Cold victims alone fell short. Count how many strong owners each Vote would lose if
+            // Pass 1's cold victims are evicted, so a cold sibling endpoint (e.g. from the same
+            // retire() call) does not falsely make the continuation's ancestor look forked.
+            // Snapshot use_count() here before can_supersede() calls weak.lock() (which bumps it).
+            std::unordered_map<const Vote*, std::pair<long, long>> dropped_votes;
+            for (const std::size_t idx : order) {
+                for (const auto& vote : images_[idx].ancestors) {
+                    if (vote) {
+                        auto& [dropped, total] = dropped_votes[vote.get()];
+                        ++dropped;
+                        total = vote.use_count();
+                    }
+                }
+            }
+            const auto only_cold_owners = [&](const Vote* v) {
+                const auto it = dropped_votes.find(v);
+                return it != dropped_votes.end() && it->second.first == it->second.second;
+            };
+            std::vector<std::size_t> superseded;
+            for (std::size_t i = 0; i < images_.size(); ++i) {
+                const auto& image = images_[i];
+                if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
+                if (!(forks(image) || heat(image))) { continue; }
+                if (can_supersede(image, only_cold_owners)) { superseded.push_back(i); }
+            }
+            std::sort(superseded.begin(), superseded.end(), [&](std::size_t a, std::size_t b) {
+                return colder(images_[a], images_[b]);
+            });
+            order.insert(order.end(), superseded.begin(), superseded.end());
+            while (available < bytes && count < order.size()) {
+                for (const Page& page : images_[order[count++]].pages) {
+                    if (page.use_count() == 1 || ++owners[page.get()] == page.use_count()) {
+                        available += kPageBytes;
+                    }
+                }
+            }
+        }
+        if (available < bytes) { return false; }
         for (std::size_t i = 0; i < count; ++i) {
             Image& victim = images_[order[i]];
             write_file(victim);

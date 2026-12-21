@@ -187,6 +187,7 @@ struct LoanableBuffer {
 struct Sequence {
     std::uint32_t position{};
     std::uint32_t proposed{};
+    std::uint32_t image_floor{};
     std::size_t trail_offset{};
     Caches kv;
     DeviceBuffer recurrence, checkpoint, image;
@@ -2241,8 +2242,9 @@ void Executor::reset(std::uint32_t slot) {
     impl_->release_held_span();
     auto& s    = impl_->sequences.at(slot);
     impl_->release(s);
-    s.position = 0;
-    s.proposed = 0;
+    s.position    = 0;
+    s.proposed    = 0;
+    s.image_floor = 0;
     s.items.clear();
     s.payloads.clear();
     s.next_image = 0;
@@ -2368,6 +2370,7 @@ void Executor::commit(Indices slots, Indices kept) {
         if (kept[i] < width) {
             if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
             s.position = end;
+        s.image_floor = std::min(s.image_floor, s.position);
             p.copy(p.verification_trail, s.recurrence, s.recurrence.bytes,
                    s.trail_offset + (kept[i] - 1) * s.recurrence.bytes);
         }
@@ -2395,8 +2398,9 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
     auto& s = p.sequences.at(slot);
     if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
     p.copy(s.held, s.recurrence);
-    s.position = *s.held_at;
-    s.proposed = 0;
+    s.position    = *s.held_at;
+    s.proposed    = 0;
+    s.image_floor = std::min(s.image_floor, s.position);
     return true;
 }
 
@@ -2420,11 +2424,17 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
     impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     impl_->copy(s.checkpoint, s.recurrence);
-    s.position = at.position;
+    s.position    = at.position;
+    s.image_floor = std::min(s.image_floor, s.position);
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
     return impl_->recurrent_bytes() + impl_->position_bytes() * at;
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t slot) {
+    auto& s = impl_->sequences.at(slot);
+    return std::exchange(s.image_floor, s.position);
 }
 
 Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
@@ -2444,7 +2454,8 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
     auto& s = impl_->sequences.at(slot);
     impl_->back(s, at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
-    s.position = at.position;
+    s.position    = at.position;
+    s.image_floor = at.position;
     s.held_at.reset();
     s.hold_wanted.reset();
 }
