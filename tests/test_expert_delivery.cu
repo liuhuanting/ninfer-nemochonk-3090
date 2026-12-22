@@ -1775,6 +1775,164 @@ int fxs_exclusive(DeviceContext& device, const std::filesystem::path& path) {
     return ok ? 0 : 1;
 }
 
+int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& path) {
+    if (vmm::granularity(device.device) == 0) { return 0; }
+    Fixture fixture(true, path, 0);
+    constexpr std::uint32_t kHostBlobSz   = (kGu + 255u) / 256u * 256u;
+    constexpr std::size_t kPinnedExperts  = 34;
+    constexpr std::size_t kFreeHostBlobs  = 16;
+    constexpr std::size_t kTotalHostBlobs = kPinnedExperts * 2 + kFreeHostBlobs;
+    PinnedHostBuffer host_arena(kTotalHostBlobs * kHostBlobSz);
+    std::memset(host_arena.data(), 0, host_arena.size());
+    auto* arena_base = static_cast<std::byte*>(host_arena.data());
+    const auto region_key = reinterpret_cast<std::uintptr_t>(arena_base);
+    FxsHostPool host_pool;
+    host_pool.normal_bytes = kHostBlobSz;
+    host_pool.large_bytes  = kHostBlobSz;
+
+    std::size_t placed_experts = 0, slot_cursor = 0;
+    for (int e = kExperts - 1; e >= 0 && placed_experts < kPinnedExperts; --e) {
+        for (int l = 0; l < kLayers && placed_experts < kPinnedExperts; ++l) {
+            auto& blobs = fixture.layers[std::size_t(l)].experts[std::size_t(e)];
+            for (int b = 0; b < 2; ++b) {
+                std::byte* slot_ptr = arena_base + slot_cursor * kHostBlobSz;
+                for (std::uint64_t i = 0; i < blobs[std::size_t(b)].bytes; ++i) {
+                    slot_ptr[i] = std::byte(signature(l, e, b, i));
+                }
+                blobs[std::size_t(b)].origin        = blobs[std::size_t(b)].extents;
+                blobs[std::size_t(b)].extents.clear();
+                blobs[std::size_t(b)].pinned        = slot_ptr;
+                blobs[std::size_t(b)].pinned_region = region_key;
+                host_pool.slots.push_back(FxsHostSlot{
+                    slot_ptr, nullptr, region_key, kHostBlobSz, 0u, l, e, std::int8_t(b)});
+                ++slot_cursor;
+            }
+            ++placed_experts;
+        }
+    }
+    for (std::size_t i = 0; i < kFreeHostBlobs; ++i) {
+        std::byte* slot_ptr = arena_base + (slot_cursor + i) * kHostBlobSz;
+        const auto idx = std::int32_t(host_pool.slots.size());
+        host_pool.slots.push_back(
+            FxsHostSlot{slot_ptr, nullptr, region_key, kHostBlobSz, 0u, -1, -1, -1});
+        host_pool.free_slots[0].push_back(idx);
+    }
+
+    class FastCpuEcho final : public ExpertCpuProducts {
+    public:
+        bool supports(std::size_t) const override { return true; }
+        Done compute(const Work& work) override {
+            auto* out          = reinterpret_cast<std::int32_t*>(work.products);
+            const auto* inputs = reinterpret_cast<const std::int32_t*>(work.inputs);
+            for (std::size_t p = 0; p < work.ids.size(); ++p) {
+                out[p] = -1;
+                if (inputs[p] != work.ids[p]) { ++bad; }
+                for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                    if (work.experts[i] == work.ids[p]) { out[p] = work.ids[p]; }
+                }
+            }
+            return {work.ids.size() * 4, 1.0};
+        }
+        std::uint64_t bad = 0;
+    } echo;
+
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.top_k             = 4;
+    options.cache_bytes       = 2ULL << 20;
+    options.staging_bytes     = 256ULL << 10;
+    options.elastic           = true;
+    options.fxs               = true;
+    options.fxs_host          = &host_pool;
+    options.cpu.products      = &echo;
+    options.cpu.input_bytes   = kPairs * 4;
+    options.cpu.product_bytes = kPairs * 4;
+    options.cpu.share         = 1.0;
+    options.cpu.threads       = 2;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+
+    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts));
+    for (int l = 0; l < kLayers; ++l) {
+        for (int e = 0; e < kExperts; ++e) { profile[std::size_t(l)][std::size_t(e)] = 100 - e; }
+    }
+    delivery.prime(&profile);
+
+    DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+    failures.fill();
+    visited.fill();
+    cpu_pairs.fill();
+    std::vector<std::int32_t> routes(kPairs);
+    const auto run_pass = [&](std::initializer_list<int> set) {
+        std::vector<int> v(set);
+        for (int p = 0; p < kPairs; ++p) { routes[p] = v[std::size_t(p) % v.size()]; }
+        ids.copy_from_host(routes.data(), ids.bytes);
+        const auto before = delivery.stats();
+        for (int l = 0; l < kLayers; ++l) {
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const ExpertDelivery::Input input{id, kPairs * 4};
+            const auto call = delivery.begin(l, id, kPairs, device.stream, {&input, 1});
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            partition<<<kPairs / 256, 256, 0, device.stream>>>(
+                id, call.cached_ids, call.missing_ids,
+                static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(cpu_pairs.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+        delivery.drain();
+        return delivery.stats() - before;
+    };
+
+    // Lend banks via 2 quiet hit-only passes before exercising CPU-miss promotion.
+    (void)run_pass({0, 1, 2, 3});
+    (void)run_pass({0, 1, 2, 3});
+    (void)run_pass({0, 1, 2, 3});
+
+    // Expert 15 is host-resident: miss 1 & 2 go to CPU, miss 3 promotes into VRAM, pass 4 hits VRAM.
+    const auto p1 = run_pass({0, 1, 2, 15});
+    const auto p2 = run_pass({0, 1, 2, 15});
+    const auto p3 = run_pass({0, 1, 2, 15});
+    const auto p4 = run_pass({0, 1, 2, 15});
+
+    // Expert 14: miss once on CPU, run 128 hit-only passes to decay counter (1 >> 1 == 0),
+    // then verify miss 1 & 2 after decay still route to CPU before miss 3 promotes.
+    const auto d0 = run_pass({0, 1, 2, 14});
+    for (int i = 0; i < 128; ++i) { (void)run_pass({0, 1, 2, 3}); }
+    const auto d1 = run_pass({0, 1, 2, 14});
+    const auto d2 = run_pass({0, 1, 2, 14});
+    const auto d3 = run_pass({0, 1, 2, 14});
+    const auto d4 = run_pass({0, 1, 2, 14});
+
+    unsigned long long bad = 0;
+    failures.copy_to_host(&bad, sizeof(bad));
+    const bool ok =
+        !bad && !echo.bad &&
+        p1.cpu_experts == kLayers && p2.cpu_experts == kLayers &&
+        p3.cpu_experts == 0 && (p3.admissions + p3.lent_admissions) == kLayers &&
+        p4.misses == 0 && p4.cpu_experts == 0 &&
+        d0.cpu_experts == kLayers && d1.cpu_experts == kLayers && d2.cpu_experts == kLayers &&
+        d3.cpu_experts == 0 && (d3.admissions + d3.lent_admissions) == kLayers &&
+        d4.misses == 0 && d4.cpu_experts == 0;
+    std::printf("fxs cpu-miss promo bad=%llu echo_bad=%llu p=[%llu,%llu,%llu,%llu] "
+                "d=[%llu,%llu,%llu,%llu,%llu] %s\n",
+                bad, (unsigned long long)echo.bad,
+                (unsigned long long)p1.cpu_experts, (unsigned long long)p2.cpu_experts,
+                (unsigned long long)p3.cpu_experts, (unsigned long long)p4.misses,
+                (unsigned long long)d0.cpu_experts, (unsigned long long)d1.cpu_experts,
+                (unsigned long long)d2.cpu_experts, (unsigned long long)d3.cpu_experts,
+                (unsigned long long)d4.misses, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1852,6 +2010,7 @@ int main(int argc, char** argv) {
             failures += admission_boundaries(device);
             failures += rans_delivery(device, path);
             failures += fxs_exclusive(device, path);
+            failures += fxs_cpu_miss_promotion(device, path);
             failures += tier_policy(device);
             failures += slot_pools(device);
             failures += alignment(device);

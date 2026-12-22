@@ -334,6 +334,8 @@ struct ExpertDelivery::Impl {
         std::vector<std::int8_t> bank_of;
         // FXS: per-blob host swap slot index [expert * blobs + b] in fxs_host->slots (-1: none).
         std::vector<std::int32_t> host_slot_of;
+        // FXS: per-expert CPU-miss counter; promotes into VRAM on the (K+1)-th CPU miss.
+        std::vector<std::uint8_t> fxs_cpu_misses;
     };
     struct Bank {
         std::int64_t layer = -1;
@@ -570,6 +572,9 @@ struct ExpertDelivery::Impl {
     static constexpr std::size_t kFxsReserve          = 10;
     static constexpr std::uint32_t kFxsWideMinPairs   = 1024; // >= ~103 tokens before reclaiming lent banks
     static constexpr std::uint64_t kFxsPal1SlotBytes  = 3276800ULL; // 3.125 MiB (PAL1 pair + single raw fallback)
+    static constexpr std::uint8_t kFxsCpuPromoteMisses    = 2;   // promote on 3rd CPU miss (K=2)
+    static constexpr std::uint32_t kFxsCpuMissDecayPasses = 128; // halve counters every 128 decode passes
+    std::uint32_t fxs_decode_passes = 0;
     std::vector<std::pair<std::size_t, std::int32_t>> fxs_evicted_ssd;
     FxsHostPool* fxs_host     = nullptr;
     std::size_t fxs_max_blobs = 0;
@@ -896,6 +901,7 @@ struct ExpertDelivery::Impl {
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
             layer.host_slot_of.assign(count * blobs, -1);
+            if (options.fxs) { layer.fxs_cpu_misses.assign(count, 0); }
             layer.table_bytes = count * spec.aliases.size() * sizeof(void*);
             layer.pal2_words  = any_pal2 ? (count + 31) / 32 : 0;
             const auto bytes  = layer.table_bytes +
@@ -2207,6 +2213,9 @@ struct ExpertDelivery::Impl {
             point_lent(it.li, it.e, dst_idx);
             ++delta.lent_admissions;
             slru_push_seg(fxs_uid(true, dst_idx), 1);
+        }
+        if (!layers[it.li].fxs_cpu_misses.empty()) {
+            layers[it.li].fxs_cpu_misses[std::size_t(it.e)] = 0;
         }
         slru_balance();
         return true;
@@ -3777,7 +3786,8 @@ struct ExpertDelivery::Impl {
     // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
     // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
     // work grows with each). Marks them in call_cpu.
-    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held) {
+    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held,
+                                        bool allow_fxs_promote) {
         const auto& layer = layers[li];
         std::vector<std::pair<std::uint32_t, std::int32_t>> order;
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
@@ -3789,13 +3799,24 @@ struct ExpertDelivery::Impl {
         }
         std::stable_sort(order.begin(), order.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::size_t gpu_least = 0;
+        if (allow_fxs_promote && !layer.fxs_cpu_misses.empty()) {
+            const auto it = std::stable_partition(order.begin(), order.end(), [&](const auto& p) {
+                const auto e = std::size_t(p.second);
+                return layer.fxs_cpu_misses[e] >= kFxsCpuPromoteMisses &&
+                       layer.lent_of[e] < 0;
+            });
+            gpu_least = std::size_t(it - order.begin());
+        }
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;
+            pairs.reserve(order.size());
             for (const auto& [n, e] : order) { pairs.push_back(int(n)); }
-            count = split.cpu_count(pairs, megabytes(li));
+            count = split.cpu_count(pairs, megabytes(li), gpu_least);
         } else {
-            count = std::min(order.size(),
+            const std::size_t eligible = order.size() - gpu_least;
+            count = std::min(eligible,
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
         std::vector<std::int32_t> out;
@@ -4086,9 +4107,22 @@ struct ExpertDelivery::Impl {
         // can be lent here. Keep filling the other bank after serving this chunk.
         const bool tail_chunk = previous_wide && call_bank >= 0 && !(request.flags & kCpuCall);
         if (previous_layer != std::int64_t(li) || (!wide && !tail_chunk)) { leave_ahead(delta); }
+        if (options.fxs && wide && !previous_wide) {
+            fxs_decode_passes = 0;
+            for (auto& l : layers) {
+                std::fill(l.fxs_cpu_misses.begin(), l.fxs_cpu_misses.end(), std::uint8_t(0));
+            }
+        }
         previous_layer = std::int64_t(li);
         previous_wide  = wide;
         const bool new_pass = !wide && last_narrow >= 0 && std::int64_t(li) < last_narrow;
+        if (options.fxs && new_pass && (request.flags & kCpuCall) &&
+            ++fxs_decode_passes >= kFxsCpuMissDecayPasses) {
+            fxs_decode_passes = 0;
+            for (auto& l : layers) {
+                for (auto& c : l.fxs_cpu_misses) { c >>= 1; }
+            }
+        }
         if (wide) { quiet_passes = 0; }
         if (per_bank && new_pass && ++quiet_passes >= 2) {
             // Only narrow calls ran for two passes: the banks become cache slots.
@@ -4144,7 +4178,8 @@ struct ExpertDelivery::Impl {
                 fxs_picked.clear();
             }
         };
-        const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
+        const auto cpu = cpu_operands ? cpu_share(li, needed, held, options.fxs && !wide)
+                                      : std::vector<std::int32_t>{};
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
         for (int e = 0; e < experts; ++e) {
@@ -4153,12 +4188,21 @@ struct ExpertDelivery::Impl {
             const bool file = on_file(layer.source.experts[std::size_t(e)]);
             ++(file ? delta.file_miss_count : delta.ram_miss_count);
             if (!wide) tier->backing(li, e, file, call_cpu[std::size_t(e)] != 0);
-            if (call_cpu[std::size_t(e)]) { continue; }
+            if (call_cpu[std::size_t(e)]) {
+                if (options.fxs && !wide && !layer.fxs_cpu_misses.empty()) {
+                    auto& cnt = layer.fxs_cpu_misses[std::size_t(e)];
+                    if (cnt < std::uint8_t(255)) { ++cnt; }
+                }
+                continue;
+            }
             const auto s = layer.slot_of[std::size_t(e)];
             if (s >= 0 && !slots[std::size_t(s)].pending) {
                 // Promoted or landed after the split read its entry.
                 point_slot(li, e, s);
-                if (options.fxs) { slru_touch(fxs_uid(false, s)); }
+                if (options.fxs) {
+                    slru_touch(fxs_uid(false, s));
+                    if (!layer.fxs_cpu_misses.empty()) { layer.fxs_cpu_misses[std::size_t(e)] = 0; }
+                }
                 continue;
             }
             if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) {
@@ -4169,7 +4213,10 @@ struct ExpertDelivery::Impl {
             // A wide call reads a lent slot's entry as a miss; the slot keeps its bytes until a
             // later call takes its bank back.
             if (layer.lent_of[std::size_t(e)] >= 0) {
-                if (options.fxs && !wide) { slru_touch(fxs_uid(true, layer.lent_of[std::size_t(e)])); }
+                if (options.fxs && !wide) {
+                    slru_touch(fxs_uid(true, layer.lent_of[std::size_t(e)]));
+                    if (!layer.fxs_cpu_misses.empty()) { layer.fxs_cpu_misses[std::size_t(e)] = 0; }
+                }
                 continue;
             }
             if (!wide && options.fxs && s < 0) {
@@ -4413,6 +4460,7 @@ struct ExpertDelivery::Impl {
                         point_lent(li, e, dst_idx);
                         ++delta.lent_admissions;
                     }
+                    if (!layer.fxs_cpu_misses.empty()) { layer.fxs_cpu_misses[std::size_t(e)] = 0; }
                     slru_push_seg(fxs_uid(dst_is_lent, dst_idx), 1);
                     continue;
                 }
@@ -5424,8 +5472,10 @@ void ExpertDelivery::invalidate() {
         p.slru_reset();
         p.fxs_free_lent.clear();
         p.fxs_evicted_ssd.clear();
+        p.fxs_decode_passes = 0;
         for (auto& layer : p.layers) {
             std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+            std::fill(layer.fxs_cpu_misses.begin(), layer.fxs_cpu_misses.end(), std::uint8_t(0));
         }
     }
     p.ahead.bank = -1;
