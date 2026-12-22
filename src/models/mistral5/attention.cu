@@ -411,6 +411,20 @@ __global__ void __launch_bounds__(radix::kThreads)
     }
 }
 
+__global__ void __launch_bounds__(radix::kGroupedThreads, 3)
+    select_grouped_kernel(Attention a, const int* position, int first, int keys_end, int stride) {
+    const int t = first + blockIdx.x, count = *position + t + 1;
+    if (count <= index_top) { return; }
+    const unsigned* scores = a.scores + std::int64_t(blockIdx.x) * stride;
+    const unsigned* most   = scores + keys_end;
+    int* top               = a.top + std::int64_t(t) * index_top;
+    __shared__ radix::SharedGrouped shared;
+    const auto emit = [&](int rank, std::int64_t i, std::uint32_t) {
+        top[rank] = static_cast<int>(i);
+    };
+    radix::select_grouped_512(shared, scores, most, count, index_top, emit);
+}
+
 // ---- Attention ----------------------------------------------------------------------------------
 // Block (token, piece), four warps: one piece of the token's 2048 positions, all of them in a wide
 // call. The sixteen query heads are the rows of the MMAs. Positions pass
@@ -711,7 +725,12 @@ void select_serial(Attention a, const int* position, int first, int keys_end, in
 
 void select_radix(Attention a, const int* position, int first, int keys_end, int stride, int n,
                   cudaStream_t stream) {
-    select_kernel<<<n, radix::kThreads, 0, stream>>>(a, position, first, keys_end, stride);
+    if (keys_end > radix::kGroupedThreshold && keys_end <= radix::kMaxGroupedKeys) {
+        select_grouped_kernel<<<n, radix::kGroupedThreads, 0, stream>>>(a, position, first,
+                                                                        keys_end, stride);
+    } else {
+        select_kernel<<<n, radix::kThreads, 0, stream>>>(a, position, first, keys_end, stride);
+    }
 }
 
 void launch_selection(Attention a, const int* position, int first, int keys_end, int stride, int n,

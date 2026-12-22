@@ -349,4 +349,328 @@ __device__ void select(Shared& sm, const unsigned* __restrict__ scores, std::int
     }
 }
 
+// Single-wave 512-thread (3 CTAs/SM on sm_86) group-compacted radix selection for long contexts
+// (80K < keys_end <= 262K) when 32-key group maxima `most[0 .. ceil(n/32)-1]` are available from
+// `index_tc_kernel`. Since each `most[g]` is an actual witness element in disjoint group `g`, the
+// 2048th largest value's 22-bit prefix `lb22` of `most[]` is a mathematically guaranteed lower
+// bound on the 2048th largest score, pruning ~70-95% of score DRAM traffic while preserving exact
+// histogram counts and earliest-index tie-breaking (`memcmp == 0` vs `select()`).
+constexpr int kGroupedThreads   = 512;
+constexpr int kGroupedThreshold = 81920;
+constexpr int kMaxGroupedKeys   = 262144;
+
+struct SharedGrouped {
+    std::uint32_t hist[kHistBins];
+    std::uint16_t live_g[kMaxGroupedKeys / 32];
+    std::int32_t wsum[kGroupedThreads / 32];
+    std::int32_t wt[kGroupedThreads / 32];
+    std::uint32_t thr_bin;
+    std::uint32_t need;
+    std::uint32_t eq_total;
+};
+
+__device__ __forceinline__ void find_thr_bin_2048_512(SharedGrouped& sm, std::uint32_t want) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int b0           = tid * 4;
+    const std::uint32_t c0 = sm.hist[b0 + 0], c1 = sm.hist[b0 + 1], c2 = sm.hist[b0 + 2],
+                        c3 = sm.hist[b0 + 3];
+    std::uint32_t quad_above = c0 + c1 + c2 + c3;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const std::uint32_t other = __shfl_down_sync(0xffffffffu, quad_above, off);
+        if (lane + off < 32) { quad_above += other; }
+    }
+    if (lane == 0) { sm.wsum[warp] = static_cast<std::int32_t>(quad_above); }
+    __syncthreads();
+    std::uint32_t wv = lane < 16 ? static_cast<std::uint32_t>(sm.wsum[lane]) : 0u;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+        const std::uint32_t other = __shfl_down_sync(0xffffffffu, wv, off);
+        if (lane + off < 16) { wv += other; }
+    }
+    const std::uint32_t higher_warps = warp < 15 ? __shfl_sync(0xffffffffu, wv, warp + 1) : 0u;
+    std::uint32_t rem                = quad_above + higher_warps;
+    const std::uint32_t cs[4]        = {c0, c1, c2, c3};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const std::uint32_t at_or_above  = rem;
+        const std::uint32_t strict_above = rem - cs[k];
+        if (at_or_above >= want && strict_above < want) {
+            sm.thr_bin  = static_cast<std::uint32_t>(b0 + k);
+            sm.need     = want - strict_above;
+            sm.eq_total = cs[k];
+        }
+        rem = strict_above;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void find_thr_bin_1024_512(SharedGrouped& sm, std::uint32_t want) {
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int lane           = tid & 31, warp = tid >> 5;
+    const int b0             = tid * 2;
+    const std::uint32_t c0   = sm.hist[b0], c1 = sm.hist[b0 + 1];
+    std::uint32_t pair_above = c0 + c1;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const std::uint32_t other = __shfl_down_sync(0xffffffffu, pair_above, off);
+        if (lane + off < 32) { pair_above += other; }
+    }
+    if (lane == 0) { sm.wsum[warp] = static_cast<std::int32_t>(pair_above); }
+    __syncthreads();
+    std::uint32_t wv = lane < 16 ? static_cast<std::uint32_t>(sm.wsum[lane]) : 0u;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+        const std::uint32_t other = __shfl_down_sync(0xffffffffu, wv, off);
+        if (lane + off < 16) { wv += other; }
+    }
+    const std::uint32_t higher_warps = warp < 15 ? __shfl_sync(0xffffffffu, wv, warp + 1) : 0u;
+    const std::uint32_t above0       = pair_above + higher_warps;
+    const std::uint32_t above1       = above0 - c0;
+    const std::uint32_t strict1      = above1 - c1;
+    if (above1 >= want && strict1 < want) {
+        sm.thr_bin  = static_cast<std::uint32_t>(b0 + 1);
+        sm.need     = want - strict1;
+        sm.eq_total = c1;
+    } else if (above0 >= want && above1 < want) {
+        sm.thr_bin  = static_cast<std::uint32_t>(b0);
+        sm.need     = want - above1;
+        sm.eq_total = c0;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int block_excl_scan_512(std::int32_t* scratch, int count, int& total) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    int incl = count;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int other = __shfl_up_sync(0xffffffffu, incl, off);
+        if (lane >= off) { incl += other; }
+    }
+    if (lane == 31) { scratch[warp] = incl; }
+    __syncthreads();
+    int wv = lane < 16 ? scratch[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+        const int other = __shfl_up_sync(0xffffffffu, wv, off);
+        if (lane >= off && lane < 16) { wv += other; }
+    }
+    total            = __shfl_sync(0xffffffffu, wv, 15);
+    const int before = warp > 0 ? __shfl_sync(0xffffffffu, wv, warp - 1) : 0;
+    return before + incl - count;
+}
+
+template <class Out>
+__device__ void select_grouped_512(SharedGrouped& sm, const unsigned* __restrict__ row,
+                                   const unsigned* __restrict__ most, int count,
+                                   std::uint32_t take, Out out) {
+    if (take == 0) { return; }
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31, warp = tid >> 5;
+    const int groups       = (count + 31) >> 5;
+    const bool most_align  = (reinterpret_cast<std::uintptr_t>(most) & 15u) == 0;
+    const bool row_align   = (reinterpret_cast<std::uintptr_t>(row) & 15u) == 0;
+    std::uint32_t lb22     = 0u;
+    int live_cnt           = 0;
+    std::uint32_t prefix   = 0u;
+    std::uint32_t mask     = 0xffe00000u;
+    std::uint32_t want     = take;
+
+    if (groups >= 2560) {
+        for (int i = tid; i < kHistBins; i += kGroupedThreads) { sm.hist[i] = 0; }
+        __syncthreads();
+        for (int base_g = 0; base_g < groups; base_g += 4 * kGroupedThreads) {
+            const int i4 = (base_g >> 2) + tid, at = i4 << 2;
+            std::uint32_t m4[4];
+            std::uint8_t v4 = 0;
+            load4(most, i4, at, groups, most_align, m4, v4);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool ok = ((v4 >> q) & 1u) != 0;
+                hist_add_warp(sm.hist, ok, ok ? (m4[q] >> 21) : 0, lane);
+            }
+        }
+        __syncthreads();
+        find_thr_bin_2048_512(sm, take);
+        lb22 = sm.thr_bin << 21;
+        if (sm.need < sm.eq_total) {
+            const std::uint32_t m_want = sm.need;
+            for (int i = tid; i < kHistBins; i += kGroupedThreads) { sm.hist[i] = 0; }
+            __syncthreads();
+            for (int base_g = 0; base_g < groups; base_g += 4 * kGroupedThreads) {
+                const int i4 = (base_g >> 2) + tid, at = i4 << 2;
+                std::uint32_t m4[4];
+                std::uint8_t v4 = 0;
+                load4(most, i4, at, groups, most_align, m4, v4);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const bool ok = ((v4 >> q) & 1u) && ((m4[q] & 0xffe00000u) == lb22);
+                    hist_add_warp(sm.hist, ok, ok ? ((m4[q] >> 10) & 0x7ffu) : 0, lane);
+                }
+            }
+            __syncthreads();
+            find_thr_bin_2048_512(sm, m_want);
+            lb22 |= (sm.thr_bin << 10);
+        }
+
+        for (int base_g = 0; base_g < groups; base_g += 4 * kGroupedThreads) {
+            const int i4 = (base_g >> 2) + tid, at = i4 << 2;
+            std::uint32_t m4[4];
+            std::uint8_t v4 = 0;
+            load4(most, i4, at, groups, most_align, m4, v4);
+            std::uint8_t km = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (((v4 >> q) & 1u) && m4[q] >= lb22) {
+                    km |= static_cast<std::uint8_t>(1u << q);
+                }
+            }
+            int ctot      = 0;
+            const int off = block_excl_scan_512(sm.wsum, __popc(static_cast<unsigned>(km)), ctot);
+            int pos       = live_cnt + off;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if ((km >> q) & 1u) { sm.live_g[pos++] = static_cast<std::uint16_t>(at + q); }
+            }
+            live_cnt += ctot;
+            __syncthreads();
+        }
+
+        for (int i = tid; i < kHistBins; i += kGroupedThreads) { sm.hist[i] = 0; }
+        __syncthreads();
+        for (int gi = warp; gi < live_cnt; gi += 16) {
+            const int pos           = (static_cast<int>(sm.live_g[gi]) << 5) + lane;
+            const bool in_b         = pos < count;
+            const std::uint32_t key = in_b ? __ldg(row + pos) : 0u;
+            const bool ok           = in_b && (key >= lb22);
+            hist_add_warp(sm.hist, ok, ok ? (key >> 21) : 0, lane);
+        }
+        __syncthreads();
+        find_thr_bin_2048_512(sm, take);
+        prefix = sm.thr_bin << 21;
+        want   = sm.need;
+    } else {
+        for (int i = tid; i < kHistBins; i += kGroupedThreads) { sm.hist[i] = 0; }
+        __syncthreads();
+        for (std::int64_t base = 0; base < count; base += 4 * kGroupedThreads) {
+            const std::int64_t i4 = (base >> 2) + tid, at = i4 << 2;
+            std::uint32_t keys[4];
+            std::uint8_t valid = 0;
+            load4(row, i4, at, count, row_align, keys, valid);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool ok = ((valid >> q) & 1u) != 0;
+                hist_add_warp(sm.hist, ok, ok ? (keys[q] >> 21) : 0, lane);
+            }
+        }
+        __syncthreads();
+        find_thr_bin_2048_512(sm, take);
+        prefix = sm.thr_bin << 21;
+        want   = sm.need;
+
+        for (int base_g = 0; base_g < groups; base_g += 4 * kGroupedThreads) {
+            const int i4 = (base_g >> 2) + tid, at = i4 << 2;
+            std::uint32_t m4[4];
+            std::uint8_t v4 = 0;
+            load4(most, i4, at, groups, most_align, m4, v4);
+            std::uint8_t km = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (((v4 >> q) & 1u) && m4[q] >= prefix) {
+                    km |= static_cast<std::uint8_t>(1u << q);
+                }
+            }
+            int ctot      = 0;
+            const int off = block_excl_scan_512(sm.wsum, __popc(static_cast<unsigned>(km)), ctot);
+            int pos       = live_cnt + off;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if ((km >> q) & 1u) { sm.live_g[pos++] = static_cast<std::uint16_t>(at + q); }
+            }
+            live_cnt += ctot;
+            __syncthreads();
+        }
+    }
+
+    const auto shrink_live = [&](std::uint32_t bound) {
+        int new_cnt = 0;
+        for (int base = 0; base < live_cnt; base += kGroupedThreads) {
+            const int idx         = base + tid;
+            const std::uint16_t g = (idx < live_cnt) ? sm.live_g[idx] : 0;
+            const bool keep       = (idx < live_cnt) && (__ldg(most + g) >= bound);
+            int ctot              = 0;
+            const int off         = block_excl_scan_512(sm.wsum, keep ? 1 : 0, ctot);
+            __syncthreads();
+            if (keep) { sm.live_g[new_cnt + off] = g; }
+            new_cnt += ctot;
+            __syncthreads();
+        }
+        live_cnt = new_cnt;
+    };
+
+    if (groups >= 2560 && prefix > lb22) { shrink_live(prefix); }
+
+    if (want < sm.eq_total) {
+        for (int i = tid; i < kHistBins; i += kGroupedThreads) { sm.hist[i] = 0; }
+        __syncthreads();
+        for (int gi = warp; gi < live_cnt; gi += 16) {
+            const int pos           = (static_cast<int>(sm.live_g[gi]) << 5) + lane;
+            const bool in_b         = pos < count;
+            const std::uint32_t key = in_b ? __ldg(row + pos) : 0u;
+            const bool ok           = in_b && (key >= lb22) && ((key & mask) == prefix);
+            hist_add_warp(sm.hist, ok, ok ? ((key >> 10) & 0x7ffu) : 0, lane);
+        }
+        __syncthreads();
+        find_thr_bin_2048_512(sm, want);
+        prefix |= (sm.thr_bin << 10);
+        mask |= 0x001ffc00u;
+        want = sm.need;
+        if (prefix > lb22) { shrink_live(prefix); }
+    }
+
+    if (want < sm.eq_total) {
+        for (int i = tid; i < 1024; i += kGroupedThreads) { sm.hist[i] = 0; }
+        __syncthreads();
+        for (int gi = warp; gi < live_cnt; gi += 16) {
+            const int pos           = (static_cast<int>(sm.live_g[gi]) << 5) + lane;
+            const bool in_b         = pos < count;
+            const std::uint32_t key = in_b ? __ldg(row + pos) : 0u;
+            const bool ok           = in_b && (key >= lb22) && ((key & mask) == prefix);
+            hist_add_warp(sm.hist, ok, ok ? (key & 0x3ffu) : 0, lane);
+        }
+        __syncthreads();
+        find_thr_bin_1024_512(sm, want);
+        prefix |= sm.thr_bin;
+        mask = 0xffffffffu;
+        want = sm.need;
+        shrink_live(prefix);
+    }
+
+    int ties_taken = 0, out_base = 0;
+    for (int base_gi = 0; base_gi < live_cnt; base_gi += 16) {
+        const int gi              = base_gi + warp;
+        const int pos             = (gi < live_cnt) ? ((static_cast<int>(sm.live_g[gi]) << 5) + lane) : count;
+        const bool in_b           = pos < count;
+        const std::uint32_t raw_k = in_b ? __ldg(row + pos) : 0u;
+        const bool ok             = in_b && (raw_k >= lb22);
+        const std::uint32_t mk    = raw_k & mask;
+        const bool is_gt          = ok && (mk > prefix);
+        const bool is_eq          = ok && (mk == prefix);
+
+        int all_ties      = 0;
+        const int tie_off = block_excl_scan_512(sm.wt, is_eq ? 1 : 0, all_ties);
+        const bool keep   = is_gt || (is_eq && (ties_taken + tie_off < static_cast<int>(want)));
+
+        int step_kept     = 0;
+        const int out_off = block_excl_scan_512(sm.wsum, keep ? 1 : 0, step_kept);
+        if (keep) { out(out_base + out_off, pos, raw_k); }
+        ties_taken += all_ties;
+        out_base += step_kept;
+        __syncthreads();
+    }
+}
+
 } // namespace ninfer::models::mistral5::kernels::radix

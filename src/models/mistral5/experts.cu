@@ -614,6 +614,370 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
                                                active_count, x, y, pal2_mask);
 }
 
+// Ampere unified grouped MoE path:
+//   - Single launch per projection handles PAL1-2level, PAL2-bitmap, and raw 17B blocks together,
+//     eliminating the separate raw-miss kernel launch and its tail wave.
+//   - Up uses 128x64 tiles with 16 warps (512 threads, 2 CTAs/SM = 66.7% occupancy, max 2 tiles/CTA
+//     with heavy multi-tile chunks scheduled first).
+//   - Down uses 64x64 tiles with 8 warps (256 threads, 3 CTAs/SM = 50.0% occupancy, 0 stack spill,
+//     1 tile/CTA in expert-contiguous order for L2 weight reuse).
+//   - Inner loop fetches (step, step+1) together via coalesced 64-bit nibble loads (32B sector) and
+//     128B cache-line activation loads, unpacks via 128-bit STS, and skips the upper 16-pair MMA
+//     half uniformly when live_pairs <= 16 while preserving identical per-(row, pair) K reduction.
+constexpr int kAmperePairTile     = 64;
+constexpr int kAmpereUpMaxTiles   = 2;
+constexpr int kAmpereDownMaxTiles = 1;
+
+int ampere_up_tiles(int pairs, int max_experts = experts) {
+    return pairs / (kAmperePairTile * kAmpereUpMaxTiles) + std::min(pairs, max_experts);
+}
+
+int ampere_down_tiles(int pairs, int max_experts = experts) {
+    return pairs / (kAmperePairTile * kAmpereDownMaxTiles) + std::min(pairs, max_experts);
+}
+
+__global__ void __launch_bounds__(512)
+    build_ampere_tiles_kernel(const int* __restrict__ bounds, int count,
+                              int2* __restrict__ up_tiles, int* __restrict__ up_count,
+                              int2* __restrict__ dn_tiles, int* __restrict__ dn_count) {
+    constexpr int kUpMaxChunk = kAmperePairTile * kAmpereUpMaxTiles;
+    __shared__ int sh_up_h[512];
+    __shared__ int sh_up_l[512];
+    __shared__ int sh_dn[512];
+    const int t   = threadIdx.x;
+    const int per = (count + 511) / 512, first = t * per, last = min(count, first + per);
+    int uh = 0, ul = 0, dc = 0;
+    for (int e = first; e < last; ++e) {
+        const int b0 = bounds[e], b1 = bounds[e + 1];
+        for (int g = b0; g < b1; g += kUpMaxChunk) {
+            if (min(kUpMaxChunk, b1 - g) > kAmperePairTile) {
+                ++uh;
+            } else {
+                ++ul;
+            }
+        }
+        dc += (b1 - b0 + kAmperePairTile - 1) / kAmperePairTile;
+    }
+    sh_up_h[t] = uh;
+    sh_up_l[t] = ul;
+    sh_dn[t]   = dc;
+    __syncthreads();
+    for (int o = 1; o < 512; o <<= 1) {
+        const int vuh = t >= o ? sh_up_h[t - o] : 0;
+        const int vul = t >= o ? sh_up_l[t - o] : 0;
+        const int vdn = t >= o ? sh_dn[t - o] : 0;
+        __syncthreads();
+        sh_up_h[t] += vuh;
+        sh_up_l[t] += vul;
+        sh_dn[t] += vdn;
+        __syncthreads();
+    }
+    const int total_uh = sh_up_h[511];
+    int at_uh          = sh_up_h[t] - uh;
+    int at_ul          = total_uh + (sh_up_l[t] - ul);
+    int at_dn          = sh_dn[t] - dc;
+    for (int e = first; e < last; ++e) {
+        const int b0 = bounds[e], b1 = bounds[e + 1];
+        for (int g = b0; g < b1; g += kUpMaxChunk) {
+            const int len     = min(kUpMaxChunk, b1 - g);
+            const int2 packed = make_int2((e & 0xFFFF) | (len << 16), g);
+            if (len > kAmperePairTile) {
+                up_tiles[at_uh++] = packed;
+            } else {
+                up_tiles[at_ul++] = packed;
+            }
+        }
+        for (int g = b0; g < b1; g += kAmperePairTile) {
+            const int len     = min(kAmperePairTile, b1 - g);
+            dn_tiles[at_dn++] = make_int2((e & 0xFFFF) | (len << 16), g);
+        }
+    }
+    if (t == 511) {
+        *up_count = total_uh + sh_up_l[511];
+        *dn_count = sh_dn[511];
+    }
+}
+
+template <int K, int N, bool Up, int Rows, int PairTile, int Warps, int MinBlocks>
+__global__ void __launch_bounds__(Warps * 32, MinBlocks)
+    grouped_ampere_kernel(Weight base, const void* const* __restrict__ table, int count,
+                          const int* __restrict__ sorted, const int2* __restrict__ tiles,
+                          const int* __restrict__ tile_count, const B* __restrict__ x,
+                          B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+#if !defined(NINFER_PRE_SM80_DEVICE)
+    constexpr int kThreads   = Warps * 32;
+    constexpr int kOwnSpan   = kThreads / 4;
+    constexpr int kRowSets   = Rows / kOwnSpan;
+    constexpr int kXOwnSpan  = kThreads / 8;
+    constexpr int kXLoads    = (PairTile + kXOwnSpan - 1) / kXOwnSpan;
+    constexpr int kPairWarps = PairTile / 32;
+    constexpr int kRowWarps  = Warps / kPairWarps;
+    constexpr int kWarpRows  = Rows / kRowWarps;
+    constexpr int kWarpM16   = kWarpRows / 16;
+    constexpr int kSteps     = K / kCols;
+    constexpr int kRawStride = kSteps * kBlock;
+    constexpr int kPalStride = kSteps * 16;
+    static_assert(N % Rows == 0 && K % kCols == 0 && kSteps % 2 == 0);
+    static_assert(Rows % kOwnSpan == 0 && PairTile % 32 == 0 && Warps % kPairWarps == 0);
+    static_assert(kWarpM16 == 1 || kWarpM16 == 2);
+
+    if (int(blockIdx.y) >= *tile_count) { return; }
+    const int2 tg       = tiles[blockIdx.y];
+    const int e         = tg.x & 0xFFFF;
+    const int chunk_len = tg.x >> 16;
+    const int g_base    = tg.y;
+    const bool is_pal   = table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
+
+    __shared__ __align__(16) B ws[2][Rows][kPitch];
+    __shared__ float scales[2][Rows];
+    __shared__ __align__(16) B xs[2][PairTile][kPitch];
+    __shared__ __align__(16) unsigned char tile_scales[Rows * kSteps];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int wm = warp % kRowWarps, wn = warp / kRowWarps, row0 = blockIdx.x * Rows;
+    const int own = tid >> 2, quarter = tid & 3, s_idx = quarter >> 1, half = quarter & 1;
+    const int x_own = tid >> 3, x_lane = tid & 7, x_s = x_lane >> 2, x_q = x_lane & 3;
+
+    const auto* expert_base =
+        table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+              : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kRawStride;
+
+    const unsigned char* nib_or_raw = expert_base;
+    bool aligned8                   = false;
+    if (is_pal) {
+        nib_or_raw = pal_load_tile_scales<N * kSteps, Rows * kSteps, kThreads>(
+            expert_base, row0 * kSteps, tid, warp, lane, tile_scales,
+            reinterpret_cast<unsigned*>(&ws[0][0][0]));
+        aligned8 = ((reinterpret_cast<std::uintptr_t>(nib_or_raw) & 7u) == 0u);
+    }
+
+    struct PairFetch {
+        uint2 w64[kRowSets];
+        unsigned sc[kRowSets];
+        uint4 xin[kXLoads];
+    };
+
+    const B* from[kXLoads];
+
+    const auto fetch_pair = [&](PairFetch& pf, int step) {
+        if (step >= kSteps) { return; }
+        if (aligned8) {
+            const auto* w0 = nib_or_raw + (row0 + own) * kPalStride + step * 16 + 8 * quarter;
+#    pragma unroll
+            for (int r = 0; r < kRowSets; ++r) {
+                pf.w64[r] = __ldg(reinterpret_cast<const uint2*>(w0 + r * kOwnSpan * kPalStride));
+                if (half == 0) {
+                    pf.sc[r] = tile_scales[(r * kOwnSpan + own) * kSteps + step + s_idx];
+                }
+            }
+        } else {
+            const int rstride = is_pal ? kPalStride : kRawStride;
+            const int sbytes  = is_pal ? 16 : kBlock;
+            const int lead    = is_pal ? 0 : 1;
+            const auto* w0 =
+                nib_or_raw + (row0 + own) * rstride + (step + s_idx) * sbytes + lead + 8 * half;
+#    pragma unroll
+            for (int r = 0; r < kRowSets; ++r) {
+                const auto* p     = w0 + r * kOwnSpan * rstride;
+                const auto at     = reinterpret_cast<std::uintptr_t>(p);
+                const unsigned sh = 8u * unsigned(at & 3u);
+                const unsigned u0 =
+                    __ldg(reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3)));
+                const unsigned u1 =
+                    __ldg(reinterpret_cast<const unsigned*>((at + 4) & ~std::uintptr_t(3)));
+                const unsigned u2 =
+                    sh ? __ldg(reinterpret_cast<const unsigned*>((at + 7) & ~std::uintptr_t(3)))
+                       : 0u;
+                pf.w64[r].x = sh ? __funnelshift_rc(u0, u1, sh) : u0;
+                pf.w64[r].y = sh ? __funnelshift_rc(u1, u2, sh) : u1;
+                if (half == 0) {
+                    pf.sc[r] = is_pal ? tile_scales[(r * kOwnSpan + own) * kSteps + step + s_idx]
+                                      : __ldg(p - 1);
+                }
+            }
+        }
+#    pragma unroll
+        for (int i = 0; i < kXLoads; ++i) {
+            if (from[i]) {
+                pf.xin[i] = __ldg(reinterpret_cast<const uint4*>(from[i] + step * kCols));
+            }
+        }
+    };
+
+    const auto unpack_pair = [&](const PairFetch& pf) {
+#    pragma unroll
+        for (int r = 0; r < kRowSets; ++r) {
+            uint4 a4, b4;
+            codes_bf16(pf.w64[r].x, 0, a4.x, a4.y);
+            codes_bf16(pf.w64[r].x, 4, b4.x, b4.y);
+            codes_bf16(pf.w64[r].y, 0, a4.z, a4.w);
+            codes_bf16(pf.w64[r].y, 4, b4.z, b4.w);
+            B* dst                                         = ws[s_idx][r * kOwnSpan + own];
+            *reinterpret_cast<uint4*>(dst + 8 * half)      = a4;
+            *reinterpret_cast<uint4*>(dst + 16 + 8 * half) = b4;
+            if (half == 0) {
+                scales[s_idx][r * kOwnSpan + own] = block_scale(pf.sc[r]);
+            }
+        }
+#    pragma unroll
+        for (int i = 0; i < kXLoads; ++i) {
+            if (from[i]) {
+                *reinterpret_cast<uint4*>(&xs[x_s][i * kXOwnSpan + x_own][8 * x_q]) = pf.xin[i];
+            }
+        }
+    };
+
+    for (int off = 0; off < chunk_len; off += PairTile) {
+        const int g = g_base + off;
+        const int n = min(PairTile, chunk_len - off);
+#    pragma unroll
+        for (int i = 0; i < kXLoads; ++i) {
+            const int p = i * kXOwnSpan + x_own;
+            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]) * K +
+                                  8 * x_lane
+                            : nullptr;
+        }
+
+        const int live_pairs = n - 32 * wn;
+        const bool computes  = live_pairs > 0;
+        const bool need_hi16 = live_pairs > 16;
+
+        float acc[kWarpM16][4][4];
+#    pragma unroll
+        for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#    pragma unroll
+                for (int q = 0; q < 4; ++q) { acc[m][j][q] = 0.f; }
+            }
+        }
+
+        const auto run_sub = [&](int sub) {
+            if (!computes) { return; }
+            const auto& a_rows = ws[sub];
+            const auto& b_rows = xs[sub];
+            unsigned a[2][kWarpM16][4];
+#    pragma unroll
+            for (int k_idx = 0; k_idx < 2; ++k_idx) {
+#    pragma unroll
+                for (int m = 0; m < kWarpM16; ++m) {
+                    ops::ldmatrix_x4(
+                        a[k_idx][m][0], a[k_idx][m][1], a[k_idx][m][2], a[k_idx][m][3],
+                        ops::smem_addr(&a_rows[kWarpRows * wm + 16 * m + (lane & 15)]
+                                              [16 * k_idx + 8 * (lane >> 4)]));
+                }
+            }
+            {
+                float part[kWarpM16][2][4] = {};
+#    pragma unroll
+                for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                    unsigned b01[2][2];
+                    ops::ldmatrix_x4(
+                        b01[0][0], b01[0][1], b01[1][0], b01[1][1],
+                        ops::smem_addr(&b_rows[32 * wn + (lane & 7) + 8 * (lane >> 4)]
+                                              [16 * k_idx + 8 * ((lane >> 3) & 1)]));
+#    pragma unroll
+                    for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            auto& c = part[m][j];
+                            ops::mma_bf16(c[0], c[1], c[2], c[3], a[k_idx][m][0], a[k_idx][m][1],
+                                          a[k_idx][m][2], a[k_idx][m][3], b01[j][0], b01[j][1]);
+                        }
+                    }
+                }
+#    pragma unroll
+                for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+                    for (int hr = 0; hr < 2; ++hr) {
+                        const float sc = scales[sub][kWarpRows * wm + 16 * m + 8 * hr + gid];
+#    pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            acc[m][j][2 * hr + 0] =
+                                fmaf(part[m][j][2 * hr + 0], sc, acc[m][j][2 * hr + 0]);
+                            acc[m][j][2 * hr + 1] =
+                                fmaf(part[m][j][2 * hr + 1], sc, acc[m][j][2 * hr + 1]);
+                        }
+                    }
+                }
+            }
+            if (need_hi16) {
+                float part[kWarpM16][2][4] = {};
+#    pragma unroll
+                for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                    unsigned b23[2][2];
+                    ops::ldmatrix_x4(
+                        b23[0][0], b23[0][1], b23[1][0], b23[1][1],
+                        ops::smem_addr(&b_rows[32 * wn + 16 + (lane & 7) + 8 * (lane >> 4)]
+                                              [16 * k_idx + 8 * ((lane >> 3) & 1)]));
+#    pragma unroll
+                    for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            auto& c = part[m][j];
+                            ops::mma_bf16(c[0], c[1], c[2], c[3], a[k_idx][m][0], a[k_idx][m][1],
+                                          a[k_idx][m][2], a[k_idx][m][3], b23[j][0], b23[j][1]);
+                        }
+                    }
+                }
+#    pragma unroll
+                for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+                    for (int hr = 0; hr < 2; ++hr) {
+                        const float sc = scales[sub][kWarpRows * wm + 16 * m + 8 * hr + gid];
+#    pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            acc[m][2 + j][2 * hr + 0] =
+                                fmaf(part[m][j][2 * hr + 0], sc, acc[m][2 + j][2 * hr + 0]);
+                            acc[m][2 + j][2 * hr + 1] =
+                                fmaf(part[m][j][2 * hr + 1], sc, acc[m][2 + j][2 * hr + 1]);
+                        }
+                    }
+                }
+            }
+        };
+
+        PairFetch pf{};
+        __syncthreads();
+        fetch_pair(pf, 0);
+        for (int step = 0; step < kSteps; step += 2) {
+            if (step > 0) { __syncthreads(); }
+            unpack_pair(pf);
+            __syncthreads();
+            fetch_pair(pf, step + 2);
+            run_sub(0);
+            run_sub(1);
+        }
+
+        if (!computes) { continue; }
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = 32 * wn + 8 * (j / 2) + 2 * tig + j % 2;
+            if (p >= n) { continue; }
+            B* out = y + std::int64_t(sorted[g + p]) * N + row0 + kWarpRows * wm + gid;
+#    pragma unroll
+            for (int m = 0; m < kWarpM16; ++m) {
+#    pragma unroll
+                for (int hr = 0; hr < 2; ++hr) {
+                    const float sum      = acc[m][j / 2][2 * hr + j % 2];
+                    out[16 * m + 8 * hr] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+                }
+            }
+        }
+    }
+#else
+    (void)base;
+    (void)table;
+    (void)count;
+    (void)sorted;
+    (void)tiles;
+    (void)tile_count;
+    (void)x;
+    (void)y;
+    (void)pal2_mask;
+#endif
+}
+
 // The same grouping without tensor cores, in FP32. Groups of kSimtPairs pairs of one expert, in
 // expert order: (expert, first pair), from one block of 1024 threads.
 constexpr int kSimtPairs = 32, kSimtRows = 256, kSimtHalf = 16, kSimtPitch = kSimtPairs + 4;
@@ -1273,10 +1637,18 @@ bool simt_tier() {
 }
 
 std::size_t expert_workspace_bytes(int n) {
-    const int pairs = n * selected;
-    const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
+    const int pairs        = n * selected;
+    const auto tier        = ops::current_device_tier();
+    const std::size_t simt =
+        simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
+    const std::size_t ampere =
+        (tier == ops::DeviceTier::Ampere)
+            ? std::size_t(ampere_up_tiles(pairs) + ampere_down_tiles(pairs)) * sizeof(int2) +
+                  2 * sizeof(int)
+            : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           std::max(ops::current_device_volta() ? volta_bytes(pairs) : 0, round256(simt));
+           std::max({ops::current_device_volta() ? volta_bytes(pairs) : std::size_t(0),
+                     round256(simt), round256(ampere)});
 }
 
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
@@ -1292,35 +1664,47 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         return;
     }
     if (!simt_tier()) {
-        // Up products in tiles of 128 rows and 64 pairs, which read each pair's input half as
-        // often, down products in tiles of 64 rows and 128 pairs; before Blackwell the inputs come
-        // through registers, on Blackwell in cp.async stages (upstream PRs #1026 + #1030).
-        const auto run = [&]<bool Staged>() {
-            grouped_kernel<latent, width, true, 128, Staged>
+        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
+            const int max_up = ampere_up_tiles(pairs, count);
+            const int max_dn = ampere_down_tiles(pairs, count);
+            auto* up_tiles   = reinterpret_cast<int2*>(
+                static_cast<std::byte*>(workspace) +
+                round256(ops::gguf::moe_routing_bytes(experts, pairs)));
+            auto* dn_tiles = up_tiles + max_up;
+            auto* up_cnt   = reinterpret_cast<int*>(dn_tiles + max_dn);
+            auto* dn_cnt   = up_cnt + 1;
+            build_ampere_tiles_kernel<<<1, 512, 0, stream>>>(r.bounds, count, up_tiles, up_cnt,
+                                                             dn_tiles, dn_cnt);
+            grouped_ampere_kernel<latent, width, true, 128, kAmperePairTile, 16, 2>
+                <<<dim3(width / 128, max_up), 16 * 32, 0, stream>>>(
+                    l.w1, table, count, r.sorted, up_tiles, up_cnt, input, intermediate,
+                    pal2_mask);
+            grouped_ampere_kernel<width, latent, false, 64, kAmperePairTile, 8, 3>
+                <<<dim3(latent / 64, max_dn), 8 * 32, 0, stream>>>(
+                    l.w2, table, count, r.sorted, dn_tiles, dn_cnt, intermediate, products,
+                    pal2_mask);
+        } else {
+            // Blackwell cp.async path (upstream PRs #1026 + #1030).
+            grouped_kernel<latent, width, true, 128, false>
                 <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                     l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
                     intermediate, pal2_mask);
             if (table && pal2_mask) {
-                grouped_pal2_kernel<latent, width, true, 128, Staged>
+                grouped_pal2_kernel<latent, width, true, 128, false>
                     <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                         l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
                         intermediate, pal2_mask);
             }
-            grouped_kernel<width, latent, false, kRows, Staged>
+            grouped_kernel<width, latent, false, kRows, false>
                 <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                     l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
                     products, pal2_mask);
             if (table && pal2_mask) {
-                grouped_pal2_kernel<width, latent, false, kRows, Staged>
+                grouped_pal2_kernel<width, latent, false, kRows, false>
                     <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                         l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
                         intermediate, products, pal2_mask);
             }
-        };
-        if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
-            run.template operator()<false>();
-        } else {
-            run.template operator()<true>();
         }
     } else {
         const int most = simt_groups(pairs);
