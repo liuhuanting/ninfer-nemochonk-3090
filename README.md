@@ -2,10 +2,24 @@
 
 **High-throughput, lossless-quality inference for `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) tuned for any single 24 GB RTX 3090 (`sm_86`) with a 32 GB system RAM target.**
 
-Forked from [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Our focus is pushing real interactive and long-context (`256K`) decode speeds as high as possible on consumer 24 GB / 32 GB hardware **without sacrificing intelligence** (no dropping active experts, full reasoning preserved, strict perplexity gate `<= 5.015`).
+Forked from [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Our focus is pushing real interactive and long-context (`256K`) decode speeds as high as possible on consumer 24 GB / 32 GB hardware **without sacrificing intelligence** (no dropping active experts, full reasoning preserved, exact perplexity baseline `4.996087` wide / `4.998757` narrow on `ppl_big.txt` — every landed build reproduces it bit-for-bit).
 
 > **Target hardware:** Any NVIDIA RTX 3090 (`24 GB` VRAM, Ampere `sm_86`) · `32 GB` system RAM target (`~30.7 GiB` usable on Linux; scales up cleanly to `64 GB+` hosts) · NVMe SSD  
 > **Target model:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`MXFP4`, `95.2B` total / ~`7B` active, `28` routed MoE layers × `512` experts, top-10, `262,144` max context)
+
+---
+
+## Fork status — 2026-12-21
+
+**Live on the reference 3090 right now:** branch `exp/fxs-wide-prefill-pal1-3090` @ `a7f8633be`, serving the Uncensored v2 artifact as `NemoChonk-Nano-95B-A7B-Uncensored` with all three late-December systems on:
+
+- **FXS — full-duplex exclusive VRAM↔host expert swap** (`--expert-fxs`): VRAM and pinned host RAM operate as one exclusive two-level cache (zero locked slots, zero duplication), swapping experts over both PCIe directions at once. Result: **0 of 14,336 experts SSD-only at startup on every layer**, and **zero SSD expert reads across 8,800 measured decode tokens** (108,859 swaps). Synthetic decode **86.71 / 85.05 tok/s** (main / held-out benches), worst-category floor up from ~68 to ~80 tok/s.
+- **Ultra-wide prefill spans** (110,592 tokens, compute still in exact 2,048-token chunks): 215K-prompt H2D expert traffic **660.94 → 81.95 GB**, bank wait **2.78 → 0.72 s**, TTFT 79.88 → **78.80 s** (prefill is now compute-bound); ~260K prompts verified end-to-end (96.60 s, recall pass).
+- **PAL1-2level scale codec** (`--expert-pal1`, `--expert-pal2` still selectable): two-level binary E8M0 scale encoding on raw E2M1 nibbles, `R = 0.9527` model-wide, bit-exact (`memcmp == 0`), decoded inline with no staging pass.
+
+Also landed since the table below was last the whole story: **PAL2-bitmap** host compaction (`d8aa1f76a`, 8,618 pinned experts), **fixed-VA workspace loans** for late-context prompt spans (`6cd90e40b`), and **prefill-reuse** (`d04bb9e66`: raw/PAL grouped-kernel split, span hold across wide spans, four conversation-checkpoint supersession fixes — interrupted 64K resume 8.9 s → 0.2 s). Known caveat being worked on: right after a wide prefill, ~932 lent-bank experts rehydrate from SSD until idle rebalance, so that request's decode tail can run 21–39 tok/s before recovering.
+
+Stable fallback: `opt/prefill-reuse-3090` @ `d04bb9e66` (`--expert-lock --expert-pal2`). All branches above are pushed and SHA-verified on this remote.
 
 ---
 
@@ -44,10 +58,17 @@ Clean topic commits stacked on `iamwavecut/ninfer-all` `2026-12-18.8` (`b037463c
 6. **Correctness & agent-friendly prefix retention (`#998`, `#1007`, `#1015–#1017`, `--host-cache-mib 512`)**
    - Banned-word `rewind()` (`#998`, `27 MiB` / `-9` slots), media-part cache boundary fix (`#1007`), and opt-in MTP/lookup upgrades (`#995`, `#1015`, `#1016` lone-gate renewal, `#1017` SMEM projection staging for `n=2..4`).
    - Keeps a `512 MiB` pinned host checkpoint store alongside `26,500 MiB` of pinned host experts (saturates around `~96K–100K` tokens; `10,052` tokens restored in `cache2.py`).
+7. **Lossless MXFP4 scale codecs — PAL2-bitmap, then PAL1-2level (`--expert-pal2` / `--expert-pal1`)**
+   - E8M0 expert scales are overwhelmingly two-valued (98.2% of scale bytes); both codecs exploit that with bit-exact palette/bitmap encodings over raw E2M1 nibbles (signed zero preserved verbatim), decoded inline in the narrow/grouped kernels and AVX2 CPU rows with no staging pass. PAL2 (`R = 0.9637`) pinned 8,618 host experts; PAL1-2level (`R = 0.9527`, per-warp prefix tables) supersedes it and frees a further ~0.52 GiB.
+   - Separate-kernel entropy codecs (rANS/Huffman) are **proven dead ends on Gen 3** by measurement: sign bits are incompressible (`H = 1.000000`), the Shannon floor leaves ≤4.2% beyond inline codecs, and even a 162.8 GB/s GPU Huffman decoder loses to raw PCIe transfer at decode batch sizes.
+8. **Fixed-VA workspace loans & ultra-wide prompt spans (`6cd90e40b`, `a2fe6867f`)**
+   - Idle verification-trail and logits-tail VRAM is lent to prompt-span workspace at fixed virtual addresses (CUDA-graph safe), then held across consecutive spans; spans widened from 10,240 to 110,592 tokens by temporarily borrowing expert-cache VRAM for the per-token streams buffer. Per-layer expert re-fetch across spans collapses (215K H2D `-87.6%`) while every kernel still executes on identical 2,048-token chunks — outputs verified token-for-token across 1-span vs 7-span runs.
+9. **FXS exclusive VRAM↔host expert swap (`--expert-fxs`, `69d3f5da8` + fixes through `a7f8633be`)**
+   - The locked/dynamic split is replaced (opt-in; `--expert-lock` intact) by one exclusive cache: on a VRAM miss, the needed expert swaps in H2D while the evicted victim swaps out D2H over PCIe's otherwise-idle downstream lane (measured 22.52 GB/s aggregate full-duplex, only 1.18× H2D slowdown). Zero duplication means VRAM slots + host slots cover all 14,336 experts — **zero SSD-only experts at startup on all 28 layers**, zero SSD reads in steady decode, with per-layer pools, `call_cpu` quiesce at `post()`, and in-flight/bank-round protection.
 
 ---
 
-## Verified benchmarks & quality gates (`a8ff15448` vs `bc4029daa`)
+## Verified benchmarks & quality gates (through `a7f8633be`)
 
 Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`2133 MT/s` DDR4) + 32 GB RAM (`5,946`-token `ppl_big.txt` gate `<= 5.015`):
 
@@ -69,7 +90,10 @@ Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`
 | `opt/lossless-wave1-3090` (`51c92c2c4`) | MXFP8 | 256K | `72.85 tok/s` | `76.14 tok/s` | `6.25 s` / `22.40 s`† | `5,835` (`4,429` locked) | `4.996087` / `4.998757` | Fallback |
 | `opt/lossless-wave2-3090` (`8b0974e16`) | MXFP8 | 256K | *(rans off)* | *(rans off)* | `165.1 s` `@215K`† | `5,765` | `4.996087` / `4.998757` | Fallback |
 | `sync/upstream-2026-12-20-p5` (`9b63f9126`) | MXFP8 | 256K | `82.42 tok/s` | `80.04 tok/s` | `5.94 s` / `27.47 s`† | `5,765` | `4.996087` / `4.998757` | Fallback |
-| **`fix/prefill-2x-read` (`88dbb98c6`)** | **MXFP8** | **256K** | **`82.45 tok/s`** | **`77.42 tok/s`** | **`6.49 s` / `12.70 s`** *(215K: `83.02 s`)* | **`5,765` (`4,369` locked)** | **`4.996087` / `4.998757`** | **Live & validated** |
+| `fix/prefill-2x-read` (`88dbb98c6`) | MXFP8 | 256K | `82.45 tok/s` | `77.42 tok/s` | `6.49 s` / `12.70 s` *(215K: `83.02 s`)* | `5,765` (`4,369` locked) | `4.996087` / `4.998757` | Fallback |
+| `opt/pal2-nmr2-3090` (`d8aa1f76a`, PAL2 on) | MXFP8 | 256K | `83.86 tok/s` | `80.56 tok/s` | `6.89 s` / `13.51 s` *(215K: `88.60 s`)* | `5,765` (`4,369` locked) / `8,618` pinned | `4.996087` / `4.998757` | Fallback |
+| `opt/prefill-reuse-3090` (`d04bb9e66`) | MXFP8 | 256K | *(not swept)* | *(not swept)* | `6.07 s` / `12.73 s` *(215K: `79.88 s`)* | `5,765` / `8,618` pinned | `4.996087` / `4.998757` | Stable fallback (swap-back) |
+| **`exp/fxs-wide-prefill-pal1-3090` (`a7f8633be`, FXS + PAL1 + wide spans)** | **MXFP8** | **256K** | **`86.71 tok/s`** | **`85.05 tok/s`** | **`6.0 s` / `11.81 s`** *(215K: `78.80 s`; ~260K: `96.60 s`)* | **`5,884` live, 0 SSD-only @ startup** | **`4.996087` / `4.998757`** | **LIVE (experimental)** |
 
 *(†`71648837c`'s `borrow_span()` double-charged already-shrunk `kv_backed` + fixed state against `cache_bytes`, collapsing `10,240`-token spans to `2,048`-token chunks on `32K+` prompts (`172.8 GiB` / `160.4 s` at `~215K`). **`88dbb98c6`** fixes the borrow gate and allows streams-tail-only borrows — cutting `~215K` `160.4 → 83.0 s` (`172.8 → 73.2 GiB` disk, `miss_read_bytes` `140.0 → 16.2 GiB`, `bank_wait` `85.8 → 6.6 s`), `32K`-on-`64K` `27.5 → 12.7 s` (`29.5 → 11.7 GiB`), and `64K` `28.4 → 23.5 s` (`32.3 → 20.6 GiB`). Wave 1 adds BF16 embedding rANS (`1,536 → 1,021 MiB`, `514 MiB` reclaimed), Landlord/GDSF cost-aware `ExpertTier`, idle lock swapping (`64` swaps), `--route-trace`, and the `NMR1` census (`28,672/28,672` `memcmp == 0`, `R = 0.910849`). Wave 2 adds opt-in `NMR1` codec/GPU decoder (`38–44 GB/s` wide, kept **off** pending high-segment `NMR2` due to `~1.7 ms` narrow latency) + lookup-only `lookup_gate.h`. Sync 5 ports 16 lossless PRs (`#1057`, `#1058` DMA-FQ huge pages `22 GB AnonHugePages`, `#1061`, `#1088` `4 MiB` round cap, `#1090`, `#1092`, `#1095`, `#1103`, `#1105`, `#1120`, `#1122` Hermes prior-turn reasoning strip, `#1130`, `#1135` F16C AVX2, `#1137`, `#1138`, `#1146`) plus `8e79b7cfd` (`512 MiB` headroom on both paths + parallel embedding gather).)*
 
@@ -128,13 +152,14 @@ Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host 
 ```bash
 ./build-sm86/apps/ninfer-serve \
   /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
-  --model-id NemoChonk-Nano-95B-A7B \
+  --model-id NemoChonk-Nano-95B-A7B-Uncensored \
   --max-concurrency 1 \
   --host 0.0.0.0 --port 8080 \
   --expert-residency host \
   --expert-host-mib 26500 \
   --host-cache-mib 512 \
-  --expert-lock \
+  --expert-fxs \
+  --expert-pal1 \
   --dense-bits mixed \
   --lm-head-q6 \
   --expert-cache-adaptive \
@@ -148,7 +173,12 @@ Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host 
 
 ## Repository branches
 
-- `nemochonk-3090` — default landing branch (latest merged NemoChonk-3090 tree + this README)
+- `nemochonk-3090` — default landing branch (stable tree through `88dbb98c6` + this README)
+- `exp/fxs-wide-prefill-pal1-3090` — **live experimental** (`a7f8633be`: PAL1-2level codec, ultra-wide 110,592-token spans, FXS exclusive swap; follow-on prefill-compute work continues here)
+- `opt/prefill-reuse-3090` — stable fallback (`d04bb9e66`: raw/PAL grouped-kernel split, span hold, conversation-checkpoint supersession fixes)
+- `fix/long-prefill-workspace-3090` — fixed-VA workspace loans for late prompt spans (`6cd90e40b`)
+- `opt/narrow-fusion-3090` — narrow fusion stack, live only via `NINFER_NO_FUSED_NARROW=1` fallback (flag-wait fusion rejected as unsound) (`57cf829c1`)
+- `opt/pal2-nmr2-3090` — PAL2-bitmap live + NMR2 rANS validated-correct, kept off (`d8aa1f76a`)
 - `fix/prefill-2x-read` — live `borrow_span()` double-charge fix + streams-tail-only borrow (`88dbb98c6`)
 - `sync/upstream-2026-12-20-p5` — upstream sync pass 5 (`9b63f9126`: 16 lossless PRs `#1057–#1146`, parallel embed gather + `512 MiB` headroom on both paths)
 - `opt/lossless-wave2-3090` — opt-in `NMR1` codec/GPU decoder (`off`), `lookup_gate.h`, idle-swap `origin` fix (`8b0974e16`)
