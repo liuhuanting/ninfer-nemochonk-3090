@@ -238,15 +238,22 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     }
 }
 
-__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y) {
+// With `cpu_flag`, a pair neither `cached` nor `missing` names takes its row from `cpu_products`
+// (take_kernel's predicate, experts.cu), so the CPU's rows need no copy into `products` first.
+__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y,
+                               const B* cpu_products, const int* cached, const int* missing,
+                               const int* cpu_flag) {
     int t = blockIdx.x;
     float vals[3], sq = 0.f;
     for (int j = 0; j < 3; ++j) {
         int i   = j * 256 + threadIdx.x;
         float z = 0;
         for (int k = 0; k < selected; ++k) {
-            int pair = t * selected + k;
-            z += weights[pair] * get(products, pair * latent + i);
+            int pair     = t * selected + k;
+            const B* src = (cpu_flag && *cpu_flag && cached[pair] < 0 && missing[pair] < 0)
+                               ? cpu_products
+                               : products;
+            z += weights[pair] * get(src, pair * latent + i);
         }
         vals[j] = z;
         sq += z * z;
@@ -790,24 +797,29 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream) {
-    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, stream);
+         cudaStream_t stream, int* fused_counters) {
+    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, stream,
+                    nullptr, fused_counters);
     combine(l, products, weights, result, n, stream);
 }
 
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const std::uint32_t* pal2_mask, int* fused_counters) {
     if (n * selected >= grouped_pairs) {
-        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream);
+        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream,
+                        pal2_mask);
     } else {
-        narrow_experts(l, table, count, ids, input, intermediate, products, n, stream);
+        narrow_experts(l, table, count, ids, input, intermediate, products, n, stream, false,
+                       pal2_mask, fused_counters);
     }
 }
 
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream) {
-    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
+             cudaStream_t stream, const B* cpu_products, const int* cached, const int* missing,
+             const int* cpu_flag) {
+    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, cpu_products,
+                                          cached, missing, cpu_flag);
     CUDA_CHECK(cudaGetLastError());
 }
 

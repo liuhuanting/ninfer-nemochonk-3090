@@ -8,6 +8,7 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "core/mxfp4_pal2.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -24,6 +25,152 @@ constexpr int kBlock = 17;
 
 __device__ __forceinline__ float block_scale(unsigned exponent) {
     return exponent ? __uint_as_float(exponent << 23) : 0x1p-127f;
+}
+
+__device__ __forceinline__ bool pal2_is_set(const std::uint32_t* mask, int blob, int count,
+                                            int e) {
+    if (!mask) { return false; }
+    const int words = (count + 31) >> 5;
+    return ((mask[blob * words + (e >> 5)] >> (e & 31)) & 1u) != 0u;
+}
+
+struct Pal2Device {
+    bool active;
+    bool is_pal1;
+    bool raw_scales;
+    bool has_esc;
+    unsigned palette4;
+    unsigned nib_align;
+    int w_lo;
+    const unsigned char* idx;
+    const unsigned char* esc;
+    const unsigned char* raw_sc;
+    const unsigned char* nib;
+    const Mxfp4Pal1Prefix* pal1_prefix;
+    const unsigned* pal1_b0;
+    const unsigned* pal1_b1;
+};
+
+template <int Blocks, int Threads, int Warps>
+__device__ __forceinline__ Pal2Device pal2_init(const unsigned char* base, bool is_pal2,
+                                                int b_lo, int b_hi, int tid, int warp,
+                                                int lane, unsigned* bm_smem,
+                                                unsigned* pref_smem,
+                                                unsigned* warp_sums) {
+    Pal2Device p{false, false, false, false, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                 nullptr, nullptr};
+    if (!is_pal2) { return p; }
+    p.active = true;
+    const unsigned magic = *reinterpret_cast<const unsigned*>(base);
+    if (magic == kMxfp4Pal1Magic) {
+        p.is_pal1 = true;
+        const auto* hdr = reinterpret_cast<const Mxfp4Pal1Header*>(base);
+        p.raw_scales    = (hdr->flags & kMxfp4Pal1FlagRaw) != 0u;
+        p.palette4      = unsigned(hdr->palette[0]) | (unsigned(hdr->palette[1]) << 8);
+        p.nib           = base + mxfp4_pal1_nibble_offset(Blocks, hdr->b1_bits, hdr->esc_count,
+                                                          hdr->flags);
+        p.nib_align     = unsigned(reinterpret_cast<std::uintptr_t>(p.nib) & 3u);
+        if (p.raw_scales) {
+            p.raw_sc = base + kMxfp4Pal1HeaderBytes;
+            return p;
+        }
+        p.pal1_prefix = reinterpret_cast<const Mxfp4Pal1Prefix*>(base + mxfp4_pal1_prefix_offset());
+        p.pal1_b0     = reinterpret_cast<const unsigned*>(base + mxfp4_pal1_b0_offset(Blocks));
+        p.pal1_b1     = reinterpret_cast<const unsigned*>(base + mxfp4_pal1_b1_offset(Blocks));
+        p.esc         = base + mxfp4_pal1_escape_offset(Blocks, hdr->b1_bits);
+        return p;
+    }
+    const auto* hdr = reinterpret_cast<const Mxfp4Pal2Header*>(base);
+    p.raw_scales    = (hdr->flags & kMxfp4Pal2FlagRaw) != 0u;
+    const unsigned esc_count = hdr->esc_count;
+    p.has_esc       = !p.raw_scales && esc_count != 0u;
+    p.palette4      = unsigned(hdr->palette[0]) | (unsigned(hdr->palette[1]) << 8) |
+                 (unsigned(hdr->palette[2]) << 16) | (unsigned(hdr->palette[3]) << 24);
+    p.nib       = base + mxfp4_pal2_nibble_offset(Blocks, esc_count, hdr->flags);
+    p.nib_align = unsigned(reinterpret_cast<std::uintptr_t>(p.nib) & 3u);
+    if (p.raw_scales) {
+        p.raw_sc = base + kMxfp4Pal2HeaderBytes;
+        return p;
+    }
+    p.idx = base + mxfp4_pal2_index_offset();
+    p.esc = base + mxfp4_pal2_escape_offset(Blocks);
+    if (!p.has_esc) { return p; }
+    p.w_lo          = b_lo >> 5;
+    const int w_hi  = (b_hi + 31) >> 5;
+    const int w_cnt = w_hi - p.w_lo;
+    const auto* bm  = reinterpret_cast<const unsigned*>(base + mxfp4_pal2_bitmap_offset(Blocks));
+    unsigned sum    = 0;
+    for (int i = tid; i < p.w_lo; i += Threads) { sum += __popc(bm[i]); }
+    sum += __shfl_down_sync(0xffffffffu, sum, 16);
+    sum += __shfl_down_sync(0xffffffffu, sum, 8);
+    sum += __shfl_down_sync(0xffffffffu, sum, 4);
+    sum += __shfl_down_sync(0xffffffffu, sum, 2);
+    sum += __shfl_down_sync(0xffffffffu, sum, 1);
+    if (lane == 0) { warp_sums[warp] = sum; }
+    for (int i = tid; i < w_cnt; i += Threads) { bm_smem[i] = bm[p.w_lo + i]; }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned acc = 0;
+        for (int wi = 0; wi < Warps; ++wi) { acc += warp_sums[wi]; }
+        for (int i = 0; i < w_cnt; ++i) {
+            pref_smem[i] = acc;
+            acc += __popc(bm_smem[i]);
+        }
+    }
+    __syncthreads();
+    return p;
+}
+
+__device__ __forceinline__ unsigned pal1_decode_one(const Mxfp4Pal1Prefix* prefix,
+                                                    const unsigned* b0, const unsigned* b1,
+                                                    const unsigned char* esc, unsigned p0,
+                                                    unsigned p1, int blk) {
+    const int w = blk >> 5;
+    const unsigned bw = __ldg(b0 + w);
+    const unsigned bit = unsigned(blk) & 31u;
+    if (!((bw >> bit) & 1u)) { return p0; }
+    const int c = blk >> 9;
+    const uint2 pv = __ldg(reinterpret_cast<const uint2*>(prefix + c));
+    unsigned add_r1 = 0u;
+    for (int wi = (c << 4); wi < w; ++wi) { add_r1 += __popc(__ldg(b0 + wi)); }
+    add_r1 += __popc(bw & ((1u << bit) - 1u));
+    const unsigned r1 = pv.x + add_r1;
+    const unsigned b1w = __ldg(b1 + (r1 >> 5));
+    if (!((b1w >> (r1 & 31u)) & 1u)) { return p1; }
+    // Count 1-bits in B1[pv.x .. r1).
+    unsigned r2 = pv.y;
+    const unsigned start_w = pv.x >> 5, end_w = r1 >> 5;
+    const unsigned start_b = pv.x & 31u, end_b = r1 & 31u;
+    if (start_w == end_w) {
+        const unsigned mask = ((1u << end_b) - 1u) & ~((1u << start_b) - 1u);
+        r2 += __popc(b1w & mask);
+    } else {
+        r2 += __popc(__ldg(b1 + start_w) & ~((1u << start_b) - 1u));
+        for (unsigned wi = start_w + 1u; wi < end_w; ++wi) { r2 += __popc(__ldg(b1 + wi)); }
+        r2 += __popc(b1w & ((1u << end_b) - 1u));
+    }
+    return __ldg(esc + r2);
+}
+
+__device__ __forceinline__ unsigned pal2_scale_at(const Pal2Device& p, int blk,
+                                                  const unsigned* bm_smem,
+                                                  const unsigned* pref_smem) {
+    if (p.raw_scales) { return p.raw_sc[blk]; }
+    if (p.is_pal1) {
+        return pal1_decode_one(p.pal1_prefix, p.pal1_b0, p.pal1_b1, p.esc, p.palette4 & 0xFFu,
+                               (p.palette4 >> 8) & 0xFFu, blk);
+    }
+    if (p.has_esc) {
+        const int rel       = (blk >> 5) - p.w_lo;
+        const unsigned word = bm_smem[rel];
+        const unsigned bit  = unsigned(blk) & 31u;
+        if ((word >> bit) & 1u) {
+            const unsigned rank = pref_smem[rel] + __popc(word & ((1u << bit) - 1u));
+            return p.esc[rank];
+        }
+    }
+    const unsigned slot = (p.idx[blk >> 2] >> (2u * (unsigned(blk) & 3u))) & 3u;
+    return (p.palette4 >> (8u * slot)) & 0xFFu;
 }
 
 // Four codes, one a byte of `codes` from bit `shift`, as BF16 pairs.
@@ -43,12 +190,203 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
 // of the row 64 below in a tile of 128, from two aligned words loaded two steps ahead. Staged, it
 // also stores a quarter step of the inputs of a pair, or of two, loaded with them; otherwise the
 // inputs arrive in three cp.async stages.
-template <int K, int N, bool Up, int Rows, bool Staged>
-__global__ void __launch_bounds__(kWarps * 32, 2)
-    grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
-                   const int* __restrict__ sorted, const int* __restrict__ active,
-                   const int* __restrict__ active_count, const B* __restrict__ x,
-                   B* __restrict__ y) {
+// O(1) parallel load + decode of a PAL1-2level tile's exact E8M0 scales into
+// `tile_scales[TileBlocks]`, returning the 16-byte-aligned nibble plane base.
+// Uses half-warp (16-lane = 512-block) prefix table lookups with zero global scan loop and zero
+// shared-memory scratch.
+template <int Blocks, int TileBlocks, int Threads>
+__device__ __forceinline__ const unsigned char* pal1_load_tile_scales(
+    const unsigned char* expert_base, int b_lo, int tid, unsigned char* tile_scales) {
+    constexpr int kTileWords  = TileBlocks >> 5;
+    constexpr int kTotalWords = Blocks >> 5;
+    static_assert(TileBlocks % 32 == 0 && Blocks % 32 == 0 && Threads % 32 == 0);
+    const auto* hdr       = reinterpret_cast<const Mxfp4Pal1Header*>(expert_base);
+    const bool raw_scales = (hdr->flags & kMxfp4Pal1FlagRaw) != 0u;
+    const auto* nib       = expert_base +
+                      mxfp4_pal1_nibble_offset(Blocks, hdr->b1_bits, hdr->esc_count, hdr->flags);
+    if (raw_scales) {
+        const auto* raw_sc = expert_base + kMxfp4Pal1HeaderBytes + b_lo;
+        for (int i = tid; i < TileBlocks; i += Threads) { tile_scales[i] = raw_sc[i]; }
+        __syncthreads();
+        return nib;
+    }
+    const unsigned p0  = hdr->palette[0];
+    const unsigned p1  = hdr->palette[1];
+    const auto* prefix = reinterpret_cast<const Mxfp4Pal1Prefix*>(
+        expert_base + mxfp4_pal1_prefix_offset());
+    const auto* b0 = reinterpret_cast<const unsigned*>(expert_base + mxfp4_pal1_b0_offset(Blocks));
+    const auto* b1 = reinterpret_cast<const unsigned*>(expert_base + mxfp4_pal1_b1_offset(Blocks));
+    const auto* esc = expert_base + mxfp4_pal1_escape_offset(Blocks, hdr->b1_bits);
+
+    const int w_lo            = b_lo >> 5;
+    const int w_hi            = w_lo + kTileWords;
+    const int c0              = b_lo >> 9;
+    const int c_end           = ((b_lo + TileBlocks - 1) >> 9) + 1;
+    const int half_warps      = Threads >> 4;
+    const int my_hw           = tid >> 4;
+    const int lane16          = tid & 15;
+    const unsigned hw_mask    = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+
+    for (int c = c0 + my_hw; c < c_end; c += half_warps) {
+        const uint2 pv         = __ldg(reinterpret_cast<const uint2*>(prefix + c));
+        const int w            = (c << 4) + lane16;
+        const unsigned b0_word = (w < kTotalWords) ? __ldg(b0 + w) : 0u;
+        const unsigned my_c1   = __popc(b0_word);
+        unsigned incl1         = my_c1;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const unsigned o = __shfl_up_sync(hw_mask, incl1, off, 16);
+            if (lane16 >= off) { incl1 += o; }
+        }
+        const unsigned r1_start = pv.x + (incl1 - my_c1);
+        unsigned b1_win         = 0u;
+        if (my_c1 != 0u) {
+            const unsigned wi   = r1_start >> 5;
+            const unsigned sh   = r1_start & 31u;
+            const unsigned lo_w = __ldg(b1 + wi);
+            const unsigned hi_w = (sh + my_c1 > 32u) ? __ldg(b1 + wi + 1u) : 0u;
+            const unsigned raw  = sh ? __funnelshift_r(lo_w, hi_w, sh) : lo_w;
+            b1_win              = (my_c1 == 32u) ? raw : (raw & ((1u << my_c1) - 1u));
+        }
+        const unsigned my_c2 = __popc(b1_win);
+        unsigned incl2       = my_c2;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const unsigned o = __shfl_up_sync(hw_mask, incl2, off, 16);
+            if (lane16 >= off) { incl2 += o; }
+        }
+        if (w >= w_lo && w < w_hi) {
+            unsigned r2_pos = pv.y + (incl2 - my_c2);
+            unsigned b0_cur = b0_word;
+            unsigned b1_cur = b1_win;
+            auto* dst       = reinterpret_cast<unsigned*>(tile_scales) + 8 * (w - w_lo);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                unsigned packed = 0u;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    unsigned s = p0;
+                    if (b0_cur & 1u) {
+                        s = (b1_cur & 1u) ? __ldg(esc + r2_pos++) : p1;
+                        b1_cur >>= 1;
+                    }
+                    b0_cur >>= 1;
+                    packed |= (s << (8u * b));
+                }
+                dst[q] = packed;
+            }
+        }
+    }
+    __syncthreads();
+    return nib;
+}
+
+// Parallel load + decode of a PAL2 or PAL1-2level tile's exact E8M0 scales into
+// `tile_scales[TileBlocks]`, returning the nibble plane base. Uses `scratch` (>= 2 * Warps words)
+// during PAL2 init only; PAL1-2level uses O(1) prefix lookups and zero scratch.
+// Marked __noinline__ so scale-header/bitmap setup registers do not inflate narrow_body's
+// steady-state FMA loop register count.
+template <int Blocks, int TileBlocks, int Threads>
+__device__ __noinline__ const unsigned char* pal_load_tile_scales(
+    const unsigned char* expert_base, int b_lo, int tid, int warp, int lane,
+    unsigned char* tile_scales, unsigned* scratch) {
+    if (*reinterpret_cast<const unsigned*>(expert_base) == kMxfp4Pal1Magic) {
+        return pal1_load_tile_scales<Blocks, TileBlocks, Threads>(expert_base, b_lo, tid,
+                                                                  tile_scales);
+    }
+    constexpr int kTileWords = TileBlocks >> 5;
+    constexpr int kLocalWarps = Threads >> 5;
+    static_assert(TileBlocks % 32 == 0 && kTileWords <= Threads);
+    const auto* hdr          = reinterpret_cast<const Mxfp4Pal2Header*>(expert_base);
+    const bool raw_scales    = (hdr->flags & kMxfp4Pal2FlagRaw) != 0u;
+    const unsigned esc_count = hdr->esc_count;
+    const auto* nib          = expert_base + mxfp4_pal2_nibble_offset(Blocks, esc_count, hdr->flags);
+    if (raw_scales) {
+        const auto* raw_sc = expert_base + kMxfp4Pal2HeaderBytes + b_lo;
+        for (int i = tid; i < TileBlocks; i += Threads) { tile_scales[i] = raw_sc[i]; }
+        __syncthreads();
+        return nib;
+    }
+    const unsigned palette4 = unsigned(hdr->palette[0]) | (unsigned(hdr->palette[1]) << 8) |
+                              (unsigned(hdr->palette[2]) << 16) | (unsigned(hdr->palette[3]) << 24);
+    const auto* idx_base = expert_base + mxfp4_pal2_index_offset() + (b_lo >> 2);
+    if (esc_count == 0u) {
+        for (int q = tid; q < TileBlocks / 4; q += Threads) {
+            const unsigned b = idx_base[q];
+            unsigned packed  = 0u;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                packed |= ((palette4 >> (8u * ((b >> (2 * u)) & 3u))) & 0xFFu) << (8u * u);
+            }
+            reinterpret_cast<unsigned*>(tile_scales)[q] = packed;
+        }
+        __syncthreads();
+        return nib;
+    }
+    const int w_lo  = b_lo >> 5;
+    const auto* bm  = reinterpret_cast<const unsigned*>(expert_base + mxfp4_pal2_bitmap_offset(Blocks));
+    const auto* esc = expert_base + mxfp4_pal2_escape_offset(Blocks);
+    unsigned pre    = 0u;
+    for (int i = tid; i < w_lo; i += Threads) { pre += __popc(__ldg(bm + i)); }
+    pre += __shfl_down_sync(0xffffffffu, pre, 16);
+    pre += __shfl_down_sync(0xffffffffu, pre, 8);
+    pre += __shfl_down_sync(0xffffffffu, pre, 4);
+    pre += __shfl_down_sync(0xffffffffu, pre, 2);
+    pre += __shfl_down_sync(0xffffffffu, pre, 1);
+    if (lane == 0) { scratch[warp] = pre; }
+    const bool in_tile    = tid < kTileWords;
+    const unsigned my_bm  = in_tile ? __ldg(bm + w_lo + tid) : 0u;
+    const unsigned my_pop = __popc(my_bm);
+    unsigned incl         = my_pop;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const unsigned other = __shfl_up_sync(0xffffffffu, incl, off);
+        if (lane >= off) { incl += other; }
+    }
+    if (lane == 31) { scratch[kLocalWarps + warp] = incl; }
+    __syncthreads();
+    unsigned base_esc = 0u;
+#pragma unroll
+    for (int wi = 0; wi < kLocalWarps; ++wi) {
+        base_esc += scratch[wi];
+        if (wi < warp) { base_esc += scratch[kLocalWarps + wi]; }
+    }
+    unsigned my_rank = base_esc + (incl - my_pop);
+    if (in_tile) {
+        const uint2 idx8 = *reinterpret_cast<const uint2*>(idx_base + 8 * tid);
+        auto* dst        = reinterpret_cast<unsigned*>(tile_scales) + 8 * tid;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const unsigned iw = (w == 0) ? idx8.x : idx8.y;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const unsigned ib  = (iw >> (8 * u)) & 0xFFu;
+                const unsigned bm4 = (my_bm >> (16 * w + 4 * u)) & 0xFu;
+                unsigned packed    = 0u;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const unsigned s =
+                        ((bm4 >> b) & 1u)
+                            ? esc[my_rank++]
+                            : ((palette4 >> (8u * ((ib >> (2 * b)) & 3u))) & 0xFFu);
+                    packed |= (s << (8u * b));
+                }
+                dst[4 * w + u] = packed;
+            }
+        }
+    }
+    __syncthreads();
+    return nib;
+}
+
+template <int K, int N, bool Up, int Rows, bool Staged, bool Pal2>
+__device__ __forceinline__ void grouped_body(Weight base, const void* const* table, int count,
+                                             const int* __restrict__ bounds,
+                                             const int* __restrict__ sorted,
+                                             const int* __restrict__ active,
+                                             const int* __restrict__ active_count,
+                                             const B* __restrict__ x, B* __restrict__ y,
+                                             const std::uint32_t* __restrict__ pal2_mask) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     // A tile's pairs, and the sets of 64 rows and of 64 pairs a thread loads.
     constexpr int kTile = kRows * kPairs / Rows, kRowSets = Rows / 64, kPairSets = kTile / 64;
@@ -56,17 +394,46 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     static_assert(N % Rows == 0 && K % kCols == 0 && K / kCols % 2 == 0 &&
                   kRowWarps * kTile / 32 == kWarps);
     if (int(blockIdx.y) >= *active_count) { return; }
+    const int e = active[blockIdx.y];
+    if constexpr (Pal2) {
+        if (!table || !pal2_is_set(pal2_mask, Up ? 0 : 1, count, e)) { return; }
+    } else {
+        if (table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e)) { return; }
+    }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
+    constexpr int kRowBytes = Pal2 ? kSteps * 16 : kStride;
+    constexpr int kStepBytes = Pal2 ? 16 : kBlock;
     __shared__ __align__(16) B ws[2][Rows][kPitch];
     __shared__ float scales[2][Rows];
     __shared__ __align__(16) B xs[Staged ? 2 : kStages][kTile][kPitch];
-    const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
+    constexpr bool kTileScales = Pal2 && Staged;
+    constexpr bool kPal2Init   = Pal2 && !Staged;
+    __shared__ __align__(16) unsigned char tile_scales[kTileScales ? Rows * kSteps : 1];
+    __shared__ unsigned pal2_bm[kPal2Init ? 256 : 1];
+    __shared__ unsigned pal2_pref[kPal2Init ? 256 : 1];
+    __shared__ unsigned pal2_warp[kPal2Init ? kWarps : 1];
+    const int begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int wm = warp % kRowWarps, wn = warp / kRowWarps, row0 = blockIdx.x * Rows;
     const int own = tid >> 2, quarter = tid & 3;
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
-                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += (row0 + own) * kStride + 1 + 4 * quarter;
+    const auto* expert_base =
+        table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+              : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    Pal2Device pal{};
+    const unsigned char* w = nullptr;
+    if constexpr (kTileScales) {
+        const auto* nib = pal_load_tile_scales<N * kSteps, Rows * kSteps, kWarps * 32>(
+            expert_base, row0 * kSteps, tid, warp, lane, tile_scales,
+            reinterpret_cast<unsigned*>(&ws[0][0][0]));
+        w = nib + (row0 + own) * (kSteps * 16) + 4 * quarter;
+    } else if constexpr (kPal2Init) {
+        pal = pal2_init<N * kSteps, kWarps * 32, kWarps>(
+            expert_base, true, row0 * kSteps, (row0 + Rows) * kSteps, tid, warp, lane, pal2_bm,
+            pal2_pref, pal2_warp);
+        w = pal.nib + (row0 + own) * (kSteps * 16) + 4 * quarter;
+    } else {
+        w = expert_base + (row0 + own) * kStride + 1 + 4 * quarter;
+    }
 
     struct Codes {
         unsigned low[kRowSets], high[kRowSets], scale[kRowSets];
@@ -78,11 +445,20 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         if (step >= kSteps) { return; }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
-            const auto* row = w + 64 * r * kStride + step * kBlock;
+            const auto* row = w + 64 * r * kRowBytes + step * kStepBytes;
             const auto at   = reinterpret_cast<std::uintptr_t>(row);
             c.low[r]        = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
             c.high[r]       = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-            if (quarter == 0) { c.scale[r] = row[-1]; }
+            if (quarter == 0) {
+                if constexpr (kTileScales) {
+                    c.scale[r] = tile_scales[(64 * r + own) * kSteps + step];
+                } else if constexpr (kPal2Init) {
+                    c.scale[r] = pal2_scale_at(pal, (row0 + 64 * r + own) * kSteps + step, pal2_bm,
+                                               pal2_pref);
+                } else {
+                    c.scale[r] = row[-1];
+                }
+            }
         }
 #    pragma unroll
         for (int i = 0; i < kPairSets; ++i) {
@@ -95,7 +471,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         if (step >= kSteps) { return; }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
-            const auto* at = w + 64 * r * kStride + step * kBlock;
+            const auto* at       = w + 64 * r * kRowBytes + step * kStepBytes;
             const unsigned shift = 8 * (unsigned(reinterpret_cast<std::uintptr_t>(at)) & 3);
             const unsigned codes = __funnelshift_rc(c.low[r], c.high[r], shift);
             uint2 a, b;
@@ -217,6 +593,27 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #endif
 }
 
+template <int K, int N, bool Up, int Rows, bool Staged>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
+                   const int* __restrict__ sorted, const int* __restrict__ active,
+                   const int* __restrict__ active_count, const B* __restrict__ x,
+                   B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+    grouped_body<K, N, Up, Rows, Staged, false>(base, table, count, bounds, sorted, active,
+                                                active_count, x, y, pal2_mask);
+}
+
+template <int K, int N, bool Up, int Rows, bool Staged>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    grouped_pal2_kernel(Weight base, const void* const* table, int count,
+                        const int* __restrict__ bounds, const int* __restrict__ sorted,
+                        const int* __restrict__ active, const int* __restrict__ active_count,
+                        const B* __restrict__ x, B* __restrict__ y,
+                        const std::uint32_t* __restrict__ pal2_mask) {
+    grouped_body<K, N, Up, Rows, Staged, true>(base, table, count, bounds, sorted, active,
+                                               active_count, x, y, pal2_mask);
+}
+
 // The same grouping without tensor cores, in FP32. Groups of kSimtPairs pairs of one expert, in
 // expert order: (expert, first pair), from one block of 1024 threads.
 constexpr int kSimtPairs = 32, kSimtRows = 256, kSimtHalf = 16, kSimtPitch = kSimtPairs + 4;
@@ -254,7 +651,7 @@ __global__ void __launch_bounds__(128)
     grouped_simt_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                         const int* __restrict__ sorted, const int2* __restrict__ groups,
                         const int* __restrict__ group_count, const B* __restrict__ x,
-                        B* __restrict__ y) {
+                        B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
     if (int(blockIdx.y) >= *group_count) { return; }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
     // Five words hold a block from any of its four alignments; the last block of a row ends its
@@ -267,6 +664,21 @@ __global__ void __launch_bounds__(128)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, row0 = blockIdx.x * kSimtRows;
     const auto* expert = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                                : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    const bool is_pal2 = table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
+    const bool is_pal1 = is_pal2 && (*reinterpret_cast<const unsigned*>(expert) == kMxfp4Pal1Magic);
+    const Mxfp4Pal2Header* pal_hdr =
+        (is_pal2 && !is_pal1) ? reinterpret_cast<const Mxfp4Pal2Header*>(expert) : nullptr;
+    const Mxfp4Pal1Header* pal1_hdr =
+        is_pal1 ? reinterpret_cast<const Mxfp4Pal1Header*>(expert) : nullptr;
+    const bool pal_raw =
+        is_pal1 ? ((pal1_hdr->flags & kMxfp4Pal1FlagRaw) != 0u)
+                : (is_pal2 && ((pal_hdr->flags & kMxfp4Pal2FlagRaw) != 0u));
+    const unsigned char* pal_nib =
+        is_pal1 ? (expert + mxfp4_pal1_nibble_offset(N * kSteps, pal1_hdr->b1_bits,
+                                                     pal1_hdr->esc_count, pal1_hdr->flags))
+                : (is_pal2 ? (expert + mxfp4_pal2_nibble_offset(N * kSteps, pal_hdr->esc_count,
+                                                                pal_hdr->flags))
+                           : nullptr);
     const auto* w = reinterpret_cast<const unsigned*>(expert + std::int64_t(row0 + 2 * tid) * kStride);
     const int own = tid % kSimtPairs, quad = tid / kSimtPairs;
     const uint2* from = nullptr;
@@ -276,6 +688,17 @@ __global__ void __launch_bounds__(128)
     }
     unsigned words[2][5];
     const auto load = [&](int s) {
+        if (is_pal2) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const auto* row = pal_nib + std::int64_t(row0 + 2 * tid + r) * (kSteps * 16) + s * 16;
+                const auto aligned_at = reinterpret_cast<std::uintptr_t>(row) & ~std::uintptr_t(3);
+                const auto* wp = reinterpret_cast<const unsigned*>(aligned_at);
+#pragma unroll
+                for (int i = 0; i < 5; ++i) { words[r][i] = __ldg(wp + i); }
+            }
+            return;
+        }
         const int first = kBlock * s / 4;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -288,8 +711,8 @@ __global__ void __launch_bounds__(128)
     float acc[8][8] = {};
     const bool busy = 8 * warp < n;
     for (int s = 0; s < kSteps; ++s) {
-        const int skip    = kBlock * s % 4;
-        const unsigned sh = 8 * (skip + 1);
+        const int skip    = is_pal2 ? int(reinterpret_cast<std::uintptr_t>(pal_nib) & 3u) : (kBlock * s % 4);
+        const unsigned sh = is_pal2 ? unsigned(8 * skip) : unsigned(8 * (skip + 1));
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             __syncthreads();
@@ -298,7 +721,38 @@ __global__ void __launch_bounds__(128)
                 float2 v[2][2];
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    const float scale = block_scale((words[r][0] >> 8 * skip) & 0xffu);
+                    unsigned exp = (words[r][0] >> 8 * skip) & 0xffu;
+                    if (is_pal2) {
+                        const int blk = (row0 + 2 * tid + r) * kSteps + s;
+                        if (is_pal1) {
+                            if (pal_raw) {
+                                exp = expert[kMxfp4Pal1HeaderBytes + blk];
+                            } else {
+                                exp = pal1_decode_one(
+                                    reinterpret_cast<const Mxfp4Pal1Prefix*>(
+                                        expert + mxfp4_pal1_prefix_offset()),
+                                    reinterpret_cast<const unsigned*>(
+                                        expert + mxfp4_pal1_b0_offset(N * kSteps)),
+                                    reinterpret_cast<const unsigned*>(
+                                        expert + mxfp4_pal1_b1_offset(N * kSteps)),
+                                    expert + mxfp4_pal1_escape_offset(N * kSteps, pal1_hdr->b1_bits),
+                                    pal1_hdr->palette[0], pal1_hdr->palette[1], blk);
+                            }
+                        } else if (pal_raw) {
+                            exp = expert[kMxfp4Pal2HeaderBytes + blk];
+                        } else {
+                            const auto* bm = reinterpret_cast<const unsigned*>(expert + mxfp4_pal2_bitmap_offset(N * kSteps));
+                            if ((bm[blk >> 5] >> (blk & 31)) & 1u) {
+                                unsigned rank = __popc(bm[blk >> 5] & ((1u << (blk & 31)) - 1u));
+                                for (int wi = 0; wi < (blk >> 5); ++wi) { rank += __popc(bm[wi]); }
+                                exp = expert[mxfp4_pal2_escape_offset(N * kSteps) + rank];
+                            } else {
+                                const unsigned slot = (expert[mxfp4_pal2_index_offset() + (blk >> 2)] >> (2u * (unsigned(blk) & 3u))) & 3u;
+                                exp = pal_hdr->palette[slot];
+                            }
+                        }
+                    }
+                    const float scale = block_scale(exp);
                     unsigned a, b;
                     codes_bf16(__funnelshift_rc(words[r][m], words[r][m + 1], sh), 4 * h, a, b);
                     const float2 p = pair_of(a), q = pair_of(b);
@@ -358,25 +812,43 @@ __global__ void __launch_bounds__(128)
 // FP32 sums of their own for each pair, which end in one fixed tree; it loads the codes of kAhead
 // blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
 // each sum one fused operation a column.
-template <int K, int N, bool Up, int Tile = 32>
-__global__ void __launch_bounds__(Tile * 4)
-    narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
-                  const B* __restrict__ x, B* __restrict__ y) {
-    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile;
+// FUSED: 0 a plain call; 1 the up half of fused_narrow_kernel (signals `arrived` when done); 2
+// its down half (waits on `arrived`, then counts `done` and the last tile resets both flags).
+template <int K, int N, bool Up, int Tile, int KAhead, int FUSED, bool Pal = true>
+__device__ __forceinline__ void narrow_body(Weight base, const void* const* table, int count,
+                                            const int* __restrict__ ids,
+                                            const B* __restrict__ x, B* __restrict__ y,
+                                            const std::uint32_t* __restrict__ pal2_mask, int pair,
+                                            int tile_block, int pairs, int* arrived, int* finished,
+                                            int up_tiles, int down_tiles) {
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = KAhead, kTile = Tile;
     constexpr int kThreads = kTile * 4, kTogether = 2;
-    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory (36
-    // words: the eight rows' four quarters read 32 different banks).
-    constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
+    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory.
+    // The pitch in words is 4 mod 32 (144 B at kAhead 8, 272 B at 16), so the eight rows' four
+    // quarters read 32 different banks.
+    constexpr int kWords    = kAhead * kBlock / 8;
+    constexpr int kRowPitch = (kWords + (kWords & 1)) * 8, kLoads = (8 * kWords + 31) / 32;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kThreads >= 32 && kTile % 8 == 0 &&
-                  kAhead * kBlock % 8 == 0 && kStride % 8 == 0 && kWords * 8 <= kRowPitch);
+                  kAhead * kBlock % 8 == 0 && kStride % 8 == 0 && kWords * 8 <= kRowPitch &&
+                  kRowPitch >= kAhead * 16 + 4 && (kRowPitch / 4) % 32 == 4);
     __shared__ __align__(16) B xs[kTogether][K];
     __shared__ __align__(16) unsigned char staged[kTile / 8][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
-    const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
+    const int tid = threadIdx.x, e = ids[pair];
     if (e < 0) { return; }
     bool seen = false;
     for (int q = tid; q < pair; q += kThreads) { seen |= ids[q] == e; }
     if (__syncthreads_or(seen)) { return; } // an earlier pair's block computes this one
+    if constexpr (FUSED == 2) {
+        // The pair's up tiles signal `arrived` after a release fence; spin (with backoff) for
+        // all of them, then acquire. Only the computing blocks wait: an earlier pair's blocks
+        // do this pair's work too, and they signal every pair they compute.
+        if (tid == 0) {
+            while (atomicAdd(&arrived[pair], 0) < up_tiles) { __nanosleep(64); }
+            __threadfence();
+        }
+        __syncthreads();
+    }
     if (tid < 32) {
         int c = 0;
         for (int first = pair; first < pairs; first += 32) {
@@ -390,21 +862,89 @@ __global__ void __launch_bounds__(Tile * 4)
     }
     __syncthreads();
     const int warp = tid >> 5, lane = tid & 31, own = (tid >> 2) & 7;
-    const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
-                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += std::int64_t(row - own) * kStride; // the warp's first row
-    // A lane's words of the warp's kAhead blocks: word t = 32 j + lane of the rows' 8 kWords.
-    int source[kLoads], target[kLoads];
+    const int row0 = tile_block * kTile, local_row = tid >> 2, row = row0 + local_row,
+              quarter = tid & 3;
+    const auto* expert_base =
+        table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+              : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    constexpr int kTileBlocks = Pal ? (kTile * kSteps) : 1;
+    __shared__ __align__(16) unsigned char tile_scales[kTileBlocks];
+    __shared__ unsigned pal_scratch[Pal ? (2 * (kThreads / 32)) : 1];
+    const bool pal_active = Pal && table && pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
+    const unsigned char* pal_nib = nullptr;
+    unsigned pal_nib_align       = 0u;
+    if constexpr (Pal) {
+        if (pal_active) {
+            pal_nib = pal_load_tile_scales<N * kSteps, kTileBlocks, kThreads>(
+                expert_base, row0 * kSteps, tid, warp, lane, tile_scales, pal_scratch);
+            pal_nib_align = unsigned(reinterpret_cast<std::uintptr_t>(pal_nib) & 3u);
+        }
+    }
+    const bool pal_aligned8  = Pal && pal_active && ((reinterpret_cast<std::uintptr_t>(pal_nib) & 7u) == 0u);
+    constexpr int kNibStride = kSteps * 16;
+    // A row's kAhead PAL2 blocks are kAhead * 16 nibble bytes: 4 * kAhead words, one more when the
+    // nibble stream is not word-aligned. Reuse `next` registers (kLoads * 2 >= kPalLoads).
+    constexpr int kPalWords   = 4 * kAhead + 1;
+    constexpr int kPalLoads   = (8 * kPalWords + 31) / 32;
+    constexpr int kPalU2      = kAhead * 2;
+    constexpr int kPalU2Loads = (8 * kPalU2) / 32;
+    static_assert(kLoads * 2 >= kPalLoads && (8 * kPalU2) % 32 == 0 && kLoads >= kPalU2Loads);
+    const auto* w = expert_base + std::int64_t(row - own) * kStride; // the warp's first row
+    const unsigned char* pal_row =
+        (Pal && pal_active) ? (pal_nib + std::int64_t(row - own) * kNibStride) : nullptr;
+    const auto* w_pal_nib = reinterpret_cast<const unsigned*>(
+        reinterpret_cast<std::uintptr_t>(pal_row) & ~std::uintptr_t(3));
+    const auto* w_pal8 = reinterpret_cast<const uint2*>(pal_row);
+    // For Pal=false (pure raw) keep precomputed offsets in registers; for Pal=true compute raw
+    // offsets inside the cold fallback branch so offset arrays never inflate PAL register pressure.
+    int source[Pal ? 1 : kLoads], target[Pal ? 1 : kLoads];
+    if constexpr (!Pal) {
 #pragma unroll
-    for (int j = 0; j < kLoads; ++j) {
-        const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
-        source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
-        target[j]   = r * kRowPitch + 8 * word;
+        for (int j = 0; j < kLoads; ++j) {
+            const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
+            source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
+            target[j]   = r * kRowPitch + 8 * word;
+        }
     }
     unsigned char* tile = staged[warp];
     uint2 next[kLoads];
+    const int pal_words = pal_nib_align ? kPalWords : 4 * kAhead;
     const auto fetch = [&](int first) {
+        if constexpr (Pal) {
+            if (pal_aligned8) {
+#pragma unroll
+                for (int j = 0; j < kPalU2Loads; ++j) {
+                    const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                    next[j] = __ldcs(w_pal8 + rr * (kNibStride / 8) + first * 2 + ww);
+                }
+                return;
+            }
+            if (pal_active) {
+                auto* next_pal = reinterpret_cast<unsigned*>(next);
+#pragma unroll
+                for (int j = 0; j < kPalLoads; ++j) {
+                    const int t = 32 * j + lane;
+                    if (t < 8 * kPalWords) {
+                        const int rr = t / kPalWords, ww = t % kPalWords;
+                        if (ww < pal_words) {
+                            next_pal[j] =
+                                __ldcs(w_pal_nib + rr * (kNibStride / 4) + first * 4 + ww);
+                        }
+                    }
+                }
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int t = 32 * j + lane;
+                if (t < 8 * kWords) {
+                    const int rr = t / kWords, ww = t % kWords;
+                    next[j] = __ldcs(reinterpret_cast<const uint2*>(
+                        w + rr * kStride + 8 * ww + first * kBlock));
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < kLoads; ++j) {
             if (source[j] >= 0) {
@@ -413,6 +953,39 @@ __global__ void __launch_bounds__(Tile * 4)
         }
     };
     const auto stash = [&] {
+        if constexpr (Pal) {
+            if (pal_aligned8) {
+#pragma unroll
+                for (int j = 0; j < kPalU2Loads; ++j) {
+                    const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                    *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
+                }
+                return;
+            }
+            if (pal_active) {
+                const auto* next_pal = reinterpret_cast<const unsigned*>(next);
+#pragma unroll
+                for (int j = 0; j < kPalLoads; ++j) {
+                    const int t = 32 * j + lane;
+                    if (t < 8 * kPalWords) {
+                        const int rr = t / kPalWords, ww = t % kPalWords;
+                        if (ww < pal_words) {
+                            *reinterpret_cast<unsigned*>(tile + rr * kRowPitch + 4 * ww) = next_pal[j];
+                        }
+                    }
+                }
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < kLoads; ++j) {
+                const int t = 32 * j + lane;
+                if (t < 8 * kWords) {
+                    const int rr = t / kWords, ww = t % kWords;
+                    *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < kLoads; ++j) {
             if (source[j] >= 0) { *reinterpret_cast<uint2*>(tile + target[j]) = next[j]; }
@@ -438,13 +1011,30 @@ __global__ void __launch_bounds__(Tile * 4)
                 fetch(0);
             }
             const unsigned char* mine = tile + own * kRowPitch;
-#pragma unroll
+            const unsigned char* row_scales = Pal ? (tile_scales + local_row * kSteps + first) : nullptr;
+            // Unrolled by two only: at kAhead 16 a full unroll takes the down kernel to 253
+            // registers (two blocks an SM, from three at 164) in staged-load live ranges.
+#pragma unroll 2
             for (int i = 0; i < kAhead; ++i) {
-                const int at         = i * kBlock + 1 + 4 * quarter;
-                const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
-                const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
-                const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
-                const float s        = block_scale(mine[i * kBlock]);
+                unsigned codes;
+                if constexpr (!Pal) {
+                    const int at        = i * kBlock + 1 + 4 * quarter;
+                    const unsigned low  = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    codes               = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                } else if (pal_aligned8) {
+                    codes = *reinterpret_cast<const unsigned*>(mine + i * 16 + 4 * quarter);
+                } else {
+                    const int at = pal_active
+                                       ? (i * 16 + 4 * quarter + int(pal_nib_align))
+                                       : (i * kBlock + 1 + 4 * quarter);
+                    const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                }
+                const unsigned exp =
+                    (Pal && pal_active) ? unsigned(row_scales[i]) : unsigned(mine[i * kBlock]);
+                const float s = block_scale(exp);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned a, b;
@@ -480,6 +1070,66 @@ __global__ void __launch_bounds__(Tile * 4)
             }
         }
         __syncthreads(); // the next pairs' inputs replace these
+    }
+    if constexpr (FUSED == 1) {
+        __syncthreads(); // every member's rows of this tile are stored
+        if (tid == 0) {
+            __threadfence(); // release them before the flags
+            for (int i = 0; i < members; ++i) { atomicAdd(&arrived[list[i]], 1); }
+        }
+    } else if constexpr (FUSED == 2) {
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            // The last down tile of a pair clears both of its flags, so the counters are zero
+            // for the next launch (a captured graph replays this kernel on them).
+            for (int i = 0; i < members; ++i) {
+                const int m = list[i];
+                if (atomicAdd(&finished[m], 1) == down_tiles - 1) {
+                    atomicExch(&arrived[m], 0);
+                    atomicExch(&finished[m], 0);
+                }
+            }
+        }
+    }
+}
+
+template <int K, int N, bool Up, int Tile = 32, int KAhead = 8, bool Pal = true>
+__global__ void __launch_bounds__(Tile * 4)
+    narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
+                  const B* __restrict__ x, B* __restrict__ y,
+                  const std::uint32_t* __restrict__ pal2_mask) {
+    narrow_body<K, N, Up, Tile, KAhead, 0, Pal>(base, table, count, ids, x, y, pal2_mask,
+                                                blockIdx.y, blockIdx.x, int(gridDim.y), nullptr,
+                                                nullptr, 0, 0);
+}
+
+// One launch a stage: blocks [pair 0's up tiles, pair 0's down tiles, pair 1's, ...]. A down
+// block waits for its pair's up tiles on `counters` (`arrived` at counters[p], `done` at
+// counters[fused_max_pairs + p], both zero between launches) instead of a kernel boundary, so a
+// pair's down products start as soon as its own up products land. Blocks issue in order, so a
+// waiting down block's up blocks are already running; and with no cooperative launch the kernel
+// stays capturable in a CUDA Graph. The intermediate keeps its exact BF16 write and
+// expert_relu2() rounding: the bodies are narrow_kernel's, unchanged.
+__global__ void __launch_bounds__(128)
+    fused_narrow_kernel(Weight w1, Weight w2, const void* const* table, int count,
+                        const int* __restrict__ ids, const B* __restrict__ input,
+                        B* __restrict__ intermediate, B* __restrict__ products,
+                        const std::uint32_t* __restrict__ pal2_mask, int* __restrict__ counters,
+                        int pairs) {
+    constexpr int kUpTiles = width / 32, kDownTiles = latent / 32;
+    constexpr int kSegment = kUpTiles + kDownTiles;
+    const int pair = blockIdx.x / kSegment, within = blockIdx.x % kSegment;
+    int* arrived  = counters;
+    int* finished = counters + fused_max_pairs;
+    if (within < kUpTiles) {
+        narrow_body<latent, width, true, 32, 8, 1>(w1, table, count, ids, input, intermediate,
+                                                   pal2_mask, pair, within, pairs, arrived, finished,
+                                                   kUpTiles, kDownTiles);
+    } else {
+        narrow_body<width, latent, false, 32, 16, 2>(w2, table, count, ids, intermediate, products,
+                                                     pal2_mask, pair, within - kUpTiles, pairs,
+                                                     arrived, finished, kUpTiles, kDownTiles);
     }
 }
 
@@ -578,17 +1228,38 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse_stage) {
-    narrow_kernel<latent, width, true>
-        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, count, ids, input, intermediate);
-    // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
-    // projection across more SMs. The resident stage keeps the wider tile.
-    if (n == 1 && sparse_stage) {
-        narrow_kernel<width, latent, false, 16><<<dim3(latent / 16, selected), 64, 0, stream>>>(
-            l.w2, table, count, ids, intermediate, products);
+                    bool sparse_stage, const std::uint32_t* pal2_mask, int* fused_counters) {
+    // One flag-wait launch for the stage's up and down products (the fused down half keeps the
+    // resident stage's 32-row tile, also for a sparse stage). Without counters (or past
+    // fused_max_pairs pairs) the two launches below run exactly as before.
+    if (fused_counters && n * selected <= fused_max_pairs) {
+        constexpr int segment = width / 32 + latent / 32;
+        fused_narrow_kernel<<<n * selected * segment, 128, 0, stream>>>(
+            l.w1, l.w2, table, count, ids, input, intermediate, products, pal2_mask,
+            fused_counters, n * selected);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const auto launch_narrow = [&]<bool Pal>() {
+        narrow_kernel<latent, width, true, 32, 8, Pal>
+            <<<dim3(width / 32, n * selected), 128, 0, stream>>>(
+                l.w1, table, count, ids, input, intermediate, pal2_mask);
+        // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
+        // projection across more SMs. The resident stage keeps the wider tile.
+        if (n == 1 && sparse_stage) {
+            narrow_kernel<width, latent, false, 16, 16, Pal>
+                <<<dim3(latent / 16, selected), 64, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+        } else {
+            narrow_kernel<width, latent, false, 32, 16, Pal>
+                <<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+        }
+    };
+    if (table && pal2_mask) {
+        launch_narrow.template operator()<true>();
     } else {
-        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-            l.w2, table, count, ids, intermediate, products);
+        launch_narrow.template operator()<false>();
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -610,11 +1281,11 @@ std::size_t expert_workspace_bytes(int n) {
 
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const std::uint32_t* pal2_mask) {
     const int pairs = n * selected;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
-    if (table && ops::current_device_volta()) {
+    if (table && !pal2_mask && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
         volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, stream);
@@ -628,11 +1299,23 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
             grouped_kernel<latent, width, true, 128, Staged>
                 <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                     l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
-                    intermediate);
+                    intermediate, pal2_mask);
+            if (table && pal2_mask) {
+                grouped_pal2_kernel<latent, width, true, 128, Staged>
+                    <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
+                        l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
+                        intermediate, pal2_mask);
+            }
             grouped_kernel<width, latent, false, kRows, Staged>
                 <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                     l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
-                    products);
+                    products, pal2_mask);
+            if (table && pal2_mask) {
+                grouped_pal2_kernel<width, latent, false, kRows, Staged>
+                    <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                        l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
+                        intermediate, products, pal2_mask);
+            }
         };
         if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
             run.template operator()<false>();
@@ -646,9 +1329,9 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         auto* found    = reinterpret_cast<int*>(groups + most);
         simt_groups_kernel<<<1, 1024, 0, stream>>>(r.bounds, count, groups, found);
         grouped_simt_kernel<latent, width, true><<<dim3(width / kSimtRows, most), 128, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate);
+            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate, pal2_mask);
         grouped_simt_kernel<width, latent, false><<<dim3(latent / kSimtRows, most), 128, 0, stream>>>(
-            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products);
+            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products, pal2_mask);
     }
     CUDA_CHECK(cudaGetLastError());
 }

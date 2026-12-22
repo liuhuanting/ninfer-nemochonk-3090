@@ -45,9 +45,15 @@ struct ExpertBlob {
     // bytes at `pinned` (a host compressed arena) or in `extents` (a sidecar file), decoded
     // on the device into the raw slot a copy would have filled. Zero: stored verbatim.
     std::uint64_t stored_bytes = 0;
+    // Inline PAL2-bitmap payload (core/mxfp4_pal2.h): `bytes` raw MXFP4 bytes stored in
+    // this many bytes with raw E2M1 nibbles, copied verbatim to VRAM and decoded inline
+    // by the CPU/GPU kernels with zero staging buffer or extra kernel launch. 0: not PAL2.
+    std::uint64_t pal2_bytes = 0;
     // The stored size of the `origin` payload in the same sense (0: the origin is raw), so
     // an idle pin exchange can hand an arena expert back to its file source exactly.
     std::uint64_t origin_stored = 0;
+    // rANS wire version when stored_bytes != 0: 0/1 = NMR1 (S<=24), 2 = NMR2 (S<=192).
+    std::uint8_t rans_version = 0;
 };
 struct ExpertAlias {
     std::size_t blob = 0;
@@ -82,6 +88,8 @@ public:
         // to decode segment by segment (core/mxfp4_rans.h), else 0. Parallel to `blobs`;
         // empty when the delivery has no compressed experts.
         std::span<const std::vector<std::uint32_t>> rans;
+        // pal2[i][b]: PAL2-bitmap stored size of blobs[i][b] when inline-encoded, else 0.
+        std::span<const std::vector<std::uint32_t>> pal2;
     };
 
     struct Done {
@@ -104,6 +112,29 @@ struct ExpertCpuOptions {
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
 };
 
+// Fixed-size per-blob pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
+// Each slot holds one expert blob (w1 or w2) in-place within its registered pinned host region.
+// Two size classes (normal ~1.54 MiB fitting 100% of w2 and >93% of w1; large = raw size) avoid
+// wasting RAM on high-entropy outliers while keeping O(1) zero-fragmentation allocation and
+// zero extra host RAM during load-time compaction.
+struct FxsHostSlot {
+    std::byte* host          = nullptr;
+    const void* device_alias = nullptr;
+    std::uintptr_t region    = 0;
+    std::uint32_t capacity   = 0;
+    std::uint8_t size_class  = 0; // 0 = normal, 1 = large
+    std::int32_t layer       = -1;
+    std::int32_t expert      = -1;
+    std::int8_t blob         = -1;
+};
+
+struct FxsHostPool {
+    std::uint32_t normal_bytes = 0;
+    std::uint32_t large_bytes  = 0;
+    std::vector<FxsHostSlot> slots;
+    std::vector<std::int32_t> free_slots[2];
+};
+
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
     // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
@@ -117,6 +148,13 @@ struct ExpertDeliveryOptions {
     // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
     // left it to this cache) keeps the slot: the tier never takes it as a victim.
     bool lock_primed = false;
+    // FXS exclusive VRAM<->Host-RAM swap with zero-lock SLRU residency across persistent + lent
+    // VRAM slots. Requires `fxs_host` (carved from the pinned host blocks) and `!lock_primed`.
+    bool fxs = false;
+    // Encode SSD->VRAM admissions on-the-fly into PAL1-2level so VRAM and Host RAM share one
+    // uniform compressed wire format and compact VRAM slot stride.
+    bool fxs_pal1_vram = false;
+    FxsHostPool* fxs_host = nullptr;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
@@ -180,6 +218,7 @@ struct ExpertDeliveryStats {
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
     std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
+    std::uint64_t fxs_swaps = 0, fxs_d2h_bytes = 0;
     float tier_cost_ratio = 1;
     double service_seconds = 0;
 };
@@ -204,6 +243,8 @@ struct ExpertDeliveryStats {
     now.ram_miss_count -= start.ram_miss_count;
     now.file_miss_count -= start.file_miss_count;
     now.miss_read_bytes -= start.miss_read_bytes;
+    now.fxs_swaps -= start.fxs_swaps;
+    now.fxs_d2h_bytes -= start.fxs_d2h_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
     now.ahead_asked -= start.ahead_asked;
@@ -238,6 +279,8 @@ struct ExpertDeliveryStats {
     a.ram_miss_count += b.ram_miss_count;
     a.file_miss_count += b.file_miss_count;
     a.miss_read_bytes += b.miss_read_bytes;
+    a.fxs_swaps += b.fxs_swaps;
+    a.fxs_d2h_bytes += b.fxs_d2h_bytes;
     if (b.requests) a.tier_cost_ratio = b.tier_cost_ratio;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
@@ -335,6 +378,9 @@ public:
     void await(cudaStream_t stream);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
+    // Optional device bitmask [blob][ceil(experts/32)] marking VRAM-held experts stored as
+    // PAL2-bitmap (1 = PAL2, 0 = raw). Null when the delivery holds no PAL2 blobs.
+    [[nodiscard]] const std::uint32_t* pal2_mask(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of
     // tables(layer)). A narrow call reads a lent expert as cached; a wide one copies it again.
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;

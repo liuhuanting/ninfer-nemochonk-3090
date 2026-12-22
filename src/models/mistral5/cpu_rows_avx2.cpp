@@ -44,6 +44,58 @@ void single(const CpuRowsCall& call) {
     });
 }
 
+void single_pal2(const CpuRowsCall& call) {
+    Pal2View pal         = Pal2View::open(call);
+    const __m128i values = _mm_setr_epi8(0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46, -128, -72,
+                                         -68, -66, -64, -62, -60, -58);
+    const __m128i mask   = _mm_set1_epi8(15);
+    std::uint32_t pal32  = 0;
+    std::memcpy(&pal32, pal.header.palette, 4);
+    const __m128i pal_vec  = _mm_cvtsi32_si128(int(pal32));
+    const __m128i idx_dup  = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i idx_mul  = _mm_setr_epi16(64, 16, 4, 1, 64, 16, 4, 1);
+    const __m128i two_bits = _mm_set1_epi16(3);
+    const std::int64_t k_steps        = call.k / 32;
+    const std::int64_t stride         = k_steps * kMxfp4Pal2NibbleBytes;
+    const std::uint8_t* const end_ptr = pal.nibbles + std::int64_t(call.end) * stride;
+    rows_indexed<1>(call, [&](int r, float* sums) {
+        const std::uint8_t* w = pal.nibbles + std::int64_t(r) * stride;
+        if (w + 2 * stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + 2 * stride), _MM_HINT_T0);
+        } else if (w + stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + stride), _MM_HINT_T0);
+        }
+        __m256 acc[4] = {};
+        std::uint32_t row_blk = std::uint32_t(r) * std::uint32_t(k_steps);
+        for (int at = 0; at < call.k; at += 256, row_blk += 8) {
+            if (at + 512 < call.k) {
+                _mm_prefetch(reinterpret_cast<const char*>(w + 256), _MM_HINT_T0);
+            }
+            std::uint8_t sc8[8];
+            pal.decode8(row_blk, pal_vec, idx_dup, idx_mul, two_bits, sc8);
+            for (int i = 0; i < 8; ++i, w += kMxfp4Pal2NibbleBytes) {
+                const __m256 scale  = _mm256_set1_ps(block_scale(sc8[i]));
+                const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
+                const __m128i lo    = _mm_shuffle_epi8(values, _mm_and_si128(codes, mask));
+                const __m128i hi =
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
+                for (int h = 0; h < 2; ++h) {
+                    const auto expand = [&](const __m128i bytes) {
+                        const __m128i zero = _mm_setzero_si128();
+                        const __m128i halves =
+                            h ? _mm_unpackhi_epi8(zero, bytes) : _mm_unpacklo_epi8(zero, bytes);
+                        return _mm256_mul_ps(_mm256_cvtph_ps(halves), scale);
+                    };
+                    const float* x = call.x[0] + at + 32 * i + 8 * h;
+                    acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
+                    acc[2 + h]     = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
+                }
+            }
+        }
+        sums[0] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+    });
+}
+
 template <int C>
 void run(const CpuRowsCall& call) {
     // Signed integer LUT of 2x MXFP4 E2M1 values: {-12,-8,-6,-4,-3,-2,-1,0,0,1,2,3,4,6,8,12}.
@@ -92,9 +144,77 @@ void run(const CpuRowsCall& call) {
     });
 }
 
+template <int C>
+void run_pal2(const CpuRowsCall& call) {
+    Pal2View pal       = Pal2View::open(call);
+    const __m128i lut  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    std::uint32_t pal32 = 0;
+    std::memcpy(&pal32, pal.header.palette, 4);
+    const __m128i pal_vec  = _mm_cvtsi32_si128(int(pal32));
+    const __m128i idx_dup  = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i idx_mul  = _mm_setr_epi16(64, 16, 4, 1, 64, 16, 4, 1);
+    const __m128i two_bits = _mm_set1_epi16(3);
+    const std::int64_t k_steps        = call.k / 32;
+    const std::int64_t stride         = k_steps * kMxfp4Pal2NibbleBytes;
+    const std::uint8_t* const end_ptr = pal.nibbles + std::int64_t(call.end) * stride;
+    rows_indexed<C>(call, [&](int r, float* sums) {
+        const std::uint8_t* w = pal.nibbles + std::int64_t(r) * stride;
+        if (w + 2 * stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + 2 * stride), _MM_HINT_T0);
+        } else if (w + stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + stride), _MM_HINT_T0);
+        }
+        __m256 acc[C][4];
+        for (auto& lanes : acc) {
+            for (auto& lane : lanes) { lane = _mm256_setzero_ps(); }
+        }
+        std::uint32_t row_blk = std::uint32_t(r) * std::uint32_t(k_steps);
+        for (int at = 0; at < call.k; at += 256, row_blk += 8) {
+            if (at + 512 < call.k) {
+                _mm_prefetch(reinterpret_cast<const char*>(w + 256), _MM_HINT_T0);
+            }
+            std::uint8_t sc8[8];
+            pal.decode8(row_blk, pal_vec, idx_dup, idx_mul, two_bits, sc8);
+            for (int i = 0; i < 8; ++i, w += kMxfp4Pal2NibbleBytes) {
+                const __m256 s    = _mm256_set1_ps(0.5F * block_scale(sc8[i]));
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
+                const __m128i lo  = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+                const __m128i hi =
+                    _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+                const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), s);
+                const __m256 w1 = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), s);
+                const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), s);
+                const __m256 w3 = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), s);
+                for (int c = 0; c < C; ++c) {
+                    const float* x = call.x[c] + at + 32 * i;
+                    acc[c][0]      = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[c][0]);
+                    acc[c][1]      = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[c][1]);
+                    acc[c][2]      = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x + 16), acc[c][2]);
+                    acc[c][3]      = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), acc[c][3]);
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            sums[c] =
+                tree(_mm256_add_ps(acc[c][0], acc[c][2]), _mm256_add_ps(acc[c][1], acc[c][3]));
+        }
+    });
+}
+
 } // namespace
 
 void cpu_rows_avx2(const CpuRowsCall& call) {
+    if (call.pal2_bytes != 0) {
+        switch (call.columns) {
+        case 1: return single_pal2(call);
+        case 2: return run_pal2<2>(call);
+        case 3: return run_pal2<3>(call);
+        default: return run_pal2<4>(call);
+        }
+    }
     switch (call.columns) {
     case 1: return single(call);
     case 2: return run<2>(call);

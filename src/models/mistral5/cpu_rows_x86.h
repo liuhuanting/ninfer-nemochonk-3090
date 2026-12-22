@@ -2,10 +2,13 @@
 
 // What the AVX2 and the AVX-512 rows share, in each one's own unnamed namespace.
 
+#include "core/mxfp4_pal2.h"
 #include "models/mistral5/cpu_rows.h"
 
 #include <bit>
+#include <cstring>
 #include <immintrin.h>
+#include <stdexcept>
 
 namespace ninfer::models::mistral5 {
 namespace {
@@ -13,6 +16,140 @@ namespace {
 inline float block_scale(std::uint8_t exponent) {
     return exponent ? std::bit_cast<float>(std::uint32_t(exponent) << 23) : 0x1p-127F;
 }
+
+struct Pal2View {
+    Mxfp4Pal2Header header{};
+    Mxfp4Pal1Header pal1_header{};
+    bool is_pal1         = false;
+    std::uint32_t blocks = 0;
+    bool raw_scales      = false;
+    const std::uint8_t* indices = nullptr;
+    const std::uint8_t* bitmap  = nullptr;
+    const std::uint8_t* b0      = nullptr;
+    const std::uint8_t* b1      = nullptr;
+    const std::uint8_t* escapes = nullptr;
+    const std::uint8_t* raw_sc  = nullptr;
+    const std::uint8_t* nibbles = nullptr;
+    std::uint32_t esc_pos       = 0;
+    std::uint32_t r1_pos        = 0;
+    std::uint32_t r2_pos        = 0;
+
+    static Pal2View open(const CpuRowsCall& call) {
+        Pal2View v;
+        if (call.pal2_bytes < 4 || (call.k % 256) != 0) {
+            throw std::runtime_error("PAL: invalid blob size or row width");
+        }
+        std::uint32_t magic = 0;
+        std::memcpy(&magic, call.weights, 4);
+        const std::uint32_t k_steps = std::uint32_t(call.k / 32);
+        const std::uint32_t start   = std::uint32_t(call.begin) * k_steps;
+        if (magic == kMxfp4Pal1Magic) {
+            if (call.pal2_bytes < sizeof(Mxfp4Pal1Header)) {
+                throw std::runtime_error("PAL1: invalid blob size");
+            }
+            v.is_pal1 = true;
+            std::memcpy(&v.pal1_header, call.weights, sizeof(v.pal1_header));
+            v.blocks = mxfp4_pal1_blocks_from_stored(v.pal1_header, call.pal2_bytes);
+            if (v.blocks == 0) { throw std::runtime_error("PAL1: corrupt header"); }
+            if (std::uint32_t(call.end) * k_steps > v.blocks) {
+                throw std::runtime_error("PAL1: row range outside blob");
+            }
+            v.header.palette[0] = v.pal1_header.palette[0];
+            v.header.palette[1] = v.pal1_header.palette[1];
+            v.raw_scales        = (v.pal1_header.flags & kMxfp4Pal1FlagRaw) != 0;
+            v.nibbles           = call.weights +
+                        mxfp4_pal1_nibble_offset(v.blocks, v.pal1_header.b1_bits,
+                                                 v.pal1_header.esc_count, v.pal1_header.flags);
+            if (v.raw_scales) {
+                v.raw_sc = call.weights + kMxfp4Pal1HeaderBytes;
+            } else {
+                v.b0      = call.weights + mxfp4_pal1_b0_offset(v.blocks);
+                v.b1      = call.weights + mxfp4_pal1_b1_offset(v.blocks);
+                v.escapes = call.weights + mxfp4_pal1_escape_offset(v.blocks, v.pal1_header.b1_bits);
+                mxfp4_pal1_prefix_ranks(call.weights, v.pal1_header, start, v.r1_pos, v.r2_pos);
+                if (v.r1_pos > v.pal1_header.b1_bits || v.r2_pos > v.pal1_header.esc_count) {
+                    throw std::runtime_error("PAL1: rank overflow");
+                }
+            }
+            return v;
+        }
+        if (call.pal2_bytes < sizeof(Mxfp4Pal2Header)) {
+            throw std::runtime_error("PAL2: invalid blob size or row width");
+        }
+        std::memcpy(&v.header, call.weights, sizeof(v.header));
+        v.blocks = mxfp4_pal2_blocks_from_stored(v.header, call.pal2_bytes);
+        if (v.blocks == 0) { throw std::runtime_error("PAL2: corrupt header"); }
+        v.raw_scales = (v.header.flags & kMxfp4Pal2FlagRaw) != 0;
+        v.nibbles    = call.weights +
+                    mxfp4_pal2_nibble_offset(v.blocks, v.header.esc_count, v.header.flags);
+        if (v.raw_scales) {
+            v.raw_sc = call.weights + kMxfp4Pal2HeaderBytes;
+        } else {
+            v.indices = call.weights + mxfp4_pal2_index_offset();
+            v.bitmap  = call.weights + mxfp4_pal2_bitmap_offset(v.blocks);
+            v.escapes = call.weights + mxfp4_pal2_escape_offset(v.blocks);
+            if (std::uint32_t(call.end) * k_steps > v.blocks) {
+                throw std::runtime_error("PAL2: row range outside blob");
+            }
+            v.esc_pos = mxfp4_pal2_prefix_escapes(v.bitmap, start);
+            if (v.esc_pos > v.header.esc_count) {
+                throw std::runtime_error("PAL2: escape rank overflow");
+            }
+        }
+        return v;
+    }
+
+    inline void decode8(std::uint32_t block_base, __m128i pal_vec, __m128i idx_dup,
+                        __m128i idx_mul, __m128i two_bits, std::uint8_t out[8]) {
+        if (raw_scales) {
+            std::memcpy(out, raw_sc + block_base, 8);
+            return;
+        }
+        if (is_pal1) {
+            const std::uint8_t p0     = pal1_header.palette[0];
+            const std::uint8_t p1     = pal1_header.palette[1];
+            const std::uint64_t fill0 = std::uint64_t(p0) * 0x0101010101010101ULL;
+            std::memcpy(out, &fill0, 8);
+            unsigned bm8 = b0[block_base >> 3];
+            while (bm8) {
+                const int bit = __builtin_ctz(bm8);
+                bm8 &= bm8 - 1u;
+                if (r1_pos >= pal1_header.b1_bits) {
+                    throw std::runtime_error("PAL1: b1 rank overrun");
+                }
+                const bool is_esc = ((b1[r1_pos >> 3] >> (r1_pos & 7u)) & 1u) != 0u;
+                ++r1_pos;
+                if (is_esc) {
+                    if (r2_pos >= pal1_header.esc_count) {
+                        throw std::runtime_error("PAL1: escape count overrun");
+                    }
+                    out[bit] = escapes[r2_pos++];
+                } else {
+                    out[bit] = p1;
+                }
+            }
+            return;
+        }
+        std::uint16_t idx16 = 0;
+        std::memcpy(&idx16, indices + (block_base >> 2), 2);
+        const __m128i bvec = _mm_cvtepu8_epi16(
+            _mm_shuffle_epi8(_mm_cvtsi32_si128(int(idx16)), idx_dup));
+        const __m128i idx16x =
+            _mm_and_si128(_mm_srli_epi16(_mm_mullo_epi16(bvec, idx_mul), 6), two_bits);
+        const __m128i idx8   = _mm_packus_epi16(idx16x, _mm_setzero_si128());
+        const __m128i pal_sc = _mm_shuffle_epi8(pal_vec, idx8);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out), pal_sc);
+        unsigned bm8 = bitmap[block_base >> 3];
+        while (bm8) {
+            const int bit = __builtin_ctz(bm8);
+            bm8 &= bm8 - 1u;
+            if (esc_pos >= header.esc_count) {
+                throw std::runtime_error("PAL2: escape count overrun");
+            }
+            out[bit] = escapes[esc_pos++];
+        }
+    }
+};
 
 // BF16's nearest value, ties to even, as FP32.
 inline __m256 to_bf16(__m256 x) {
@@ -70,17 +207,38 @@ inline float tree(__m256 low, __m256 high) {
 template <int C, class Row>
 void rows(const CpuRowsCall& call, Row&& row) {
     const std::int64_t stride = std::int64_t(call.k / 32) * kMxfp4Block;
+    const auto finish         = [&](int r, float* sums) {
+        if (call.activate) {
+            alignas(32) float v[8] = {};
+            for (int c = 0; c < C; ++c) { v[c] = sums[c]; }
+            _mm256_store_ps(v, expert_relu2(_mm256_load_ps(v)));
+            for (int c = 0; c < C; ++c) { sums[c] = v[c]; }
+        }
+        alignas(32) float v[8] = {};
+        for (int c = 0; c < C; ++c) { v[c] = sums[c]; }
+        _mm256_store_ps(v, to_bf16(_mm256_load_ps(v)));
+        for (int c = 0; c < C; ++c) { call.out[c][r] = v[c]; }
+    };
     for (int r = call.begin; r < call.end; ++r) {
         float sums[C];
-        row(call.weights + r * stride, sums);
-        for (int c = 0; c < C; ++c) { call.out[c][r] = sums[c]; }
+        row(call.weights + std::int64_t(r) * stride, sums);
+        finish(r, sums);
     }
-    for (int c = 0; c < C; ++c) {
-        for (int r = call.begin; r < call.end; r += 8) {
-            __m256 x = _mm256_loadu_ps(call.out[c] + r);
-            if (call.activate) { x = expert_relu2(x); }
-            _mm256_storeu_ps(call.out[c] + r, to_bf16(x));
-        }
+}
+
+template <int C, class Row>
+void rows_indexed(const CpuRowsCall& call, Row&& row) {
+    const auto finish = [&](int r, float* sums) {
+        alignas(32) float v[8] = {};
+        for (int c = 0; c < C; ++c) { v[c] = sums[c]; }
+        if (call.activate) { _mm256_store_ps(v, expert_relu2(_mm256_load_ps(v))); }
+        _mm256_store_ps(v, to_bf16(_mm256_load_ps(v)));
+        for (int c = 0; c < C; ++c) { call.out[c][r] = v[c]; }
+    };
+    for (int r = call.begin; r < call.end; ++r) {
+        float sums[C];
+        row(r, sums);
+        finish(r, sums);
     }
 }
 

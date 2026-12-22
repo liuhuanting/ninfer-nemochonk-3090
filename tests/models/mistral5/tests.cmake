@@ -18,3 +18,8 @@ ninfer_add_test(ninfer_mistral5_frontend_test NEEDS_SOURCE_DIR
 ninfer_add_test(ninfer_mistral5_tekken_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tekken.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_pal2_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../test_pal2.cu"
+  LIBRARIES ninfer_model_runtime ninfer_core)
+set_tests_properties(ninfer_pal2_test PROPERTIES SKIP_RETURN_CODE 77)

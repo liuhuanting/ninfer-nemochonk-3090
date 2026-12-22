@@ -794,6 +794,227 @@ void check_message_checkpoint() {
           "frontiers kSeparation away keep the checkpoint");
 }
 
+void check_supersede_ancestor() {
+    const auto base = prompt(100, 11);
+    auto ext        = base;
+    ext.resize(150, 77);
+    auto div = base;
+    div.resize(150, 88);
+    // 1. Single-lineage PrivateEndpoint supersedes its own hot un-forked strict-prefix ancestor.
+    {
+        Store store;
+        configure(store, 4, {}, false); // holds at most one 4-page image (100/150 both round to 4 pages)
+        Store::Lineage lineage;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, lineage, save(100, 1))
+                  .has_value(),
+              "ancestor saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "ancestor restored once (now hot)");
+        store.trim(lineage, 100);
+        check(store.put(ext, {}, PrefixReusePath::PrivateEndpoint, 150, lineage, save(150, 2))
+                  .has_value(),
+              "longer same-lineage PrivateEndpoint supersedes un-forked ancestor");
+        check(!store.index(base, {}) && store.index(ext, {}),
+              "ancestor evicted and longer endpoint kept");
+    }
+    // 2. A forked ancestor (two live branches) must NOT be superseded.
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        Store::Lineage first, second;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, first, save(100, 1))
+                  .has_value(),
+              "fork ancestor saved");
+        check(store.load(base, {}, first, [](auto&, auto, auto) {}).has_value(),
+              "first branch restored");
+        check(store.load(base, {}, second, [](auto&, auto, auto) {}).has_value(),
+              "second branch restored");
+        check(!store.put(ext, {}, PrefixReusePath::PrivateEndpoint, 150, first, save(150, 2)),
+              "forked ancestor stays protected");
+        check(store.index(base, {}) && !store.index(ext, {}),
+              "forked ancestor retained on refusal");
+    }
+    // 3. A SharedStablePrefix or PrivateLongAnchor ancestor, or an unrelated hot image, stays protected;
+    //    an un-forked same-lineage PrivateTurnClosure may be superseded by its longer continuation.
+    for (auto anc_path : {PrefixReusePath::SharedStablePrefix, PrefixReusePath::PrivateLongAnchor}) {
+        Store store;
+        configure(store, 4, {}, false);
+        Store::Lineage lineage;
+        check(store.put(base, {}, anc_path, 100, lineage, save(100, 1)).has_value(),
+              "protected ancestor saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "protected ancestor restored");
+        check(!store.put(ext, {}, PrefixReusePath::PrivateEndpoint, 150, lineage, save(150, 2)),
+              "protected ancestor stays protected");
+    }
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        Store::Lineage lineage;
+        check(store.put(base, {}, PrefixReusePath::PrivateTurnClosure, 100, lineage, save(100, 1))
+                  .has_value(),
+              "turn-closure ancestor saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "turn-closure ancestor restored");
+        check(store.put(ext, {}, PrefixReusePath::PrivateTurnClosure, 150, lineage, save(150, 2))
+                  .has_value(),
+              "longer turn-closure supersedes un-forked same-lineage turn-closure");
+        check(!store.index(base, {}) && store.index(ext, {}).has_value(),
+              "turn-closure ancestor replaced by longer continuation");
+    }
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        Store::Lineage a_lin, b_lin;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, a_lin, save(100, 1))
+                  .has_value(),
+              "unrelated hot image saved");
+        check(store.load(base, {}, a_lin, [](auto&, auto, auto) {}).has_value(),
+              "unrelated hot image restored");
+        check(!store.put(prompt(150, 99), {}, PrefixReusePath::PrivateEndpoint, 150, b_lin,
+                         save(150, 2)),
+              "unrelated hot image stays protected");
+    }
+    // 4. When both fit within the budget, ancestor is kept alongside its continuation.
+    {
+        Store store;
+        configure(store, 8, {}, false);
+        Store::Lineage lineage;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, lineage, save(100, 1))
+                  .has_value(),
+              "coexisting ancestor saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "coexisting ancestor restored");
+        check(store.put(ext, {}, PrefixReusePath::PrivateEndpoint, 150, lineage, save(150, 2))
+                  .has_value(),
+              "coexisting continuation saved");
+        check(store.index(base, {}) && store.index(ext, {}),
+              "both ancestor and continuation coexist when budget allows");
+    }
+    // 5. Divergent prefix after rewind (trim below ancestor) cannot supersede ancestor.
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        Store::Lineage lineage;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, lineage, save(100, 1))
+                  .has_value(),
+              "rewound ancestor saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "rewound ancestor restored");
+        store.trim(lineage, 0);
+        check(!store.put(div, {}, PrefixReusePath::PrivateEndpoint, 150, lineage, save(150, 2)),
+              "trimmed lineage cannot supersede hot ancestor");
+    }
+    // 6. Oversize image (> host_budget) is refused without evicting the existing image.
+    {
+        auto oversize_bytes = [](std::uint32_t pos) -> std::uint64_t {
+            return pos >= 1000 ? 5 * kPage : image_bytes(pos);
+        };
+        auto oversize_save = [](std::uint32_t pos) {
+            return [pos](std::span<std::byte* const>, std::size_t, std::size_t) {
+                return Header{.position = pos};
+            };
+        };
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 4 * kPage;
+        options.host_reserve = 4 * kPage;
+        store.configure(options, "test-image3-profile", oversize_bytes, {});
+        store.pin_reserve();
+        Store::Lineage lineage;
+        check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, lineage, oversize_save(100))
+                  .has_value(),
+              "base image saved");
+        check(store.load(base, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "base image restored");
+        auto huge = base;
+        huge.resize(1000, 55);
+        check(!store.put(huge, {}, PrefixReusePath::PrivateEndpoint, 1000, lineage,
+                         oversize_save(1000)),
+              "oversize image refused");
+        check(store.index(base, {}).has_value(), "existing image untouched on oversize refusal");
+    }
+    // 7. A cold sibling endpoint holding an ancestor vote (same retire()) must not falsely mark
+    //    the ancestor as forked once Pass 1 already selects that cold sibling for eviction.
+    {
+        auto sized = [](std::uint32_t pos) -> std::uint64_t {
+            if (pos <= 105) { return 3 * kPage; }
+            if (pos <= 140) { return 4 * kPage; }
+            return 4 * kPage;
+        };
+        auto sized_save = [sized](std::uint32_t pos) {
+            return [pos, sized](std::span<std::byte* const>, std::size_t, std::size_t) {
+                (void)sized(pos);
+                return Header{.position = pos};
+            };
+        };
+        auto configure_sized = [&](Store& store, std::uint64_t pages) {
+            ContextImageStoreOptions options;
+            options.host_budget  = pages * kPage;
+            options.host_reserve = 4 * kPage;
+            store.configure(options, "test-image3-profile", sized, {});
+            store.pin_reserve();
+        };
+        auto cp = base;
+        cp.resize(90);
+        auto sib = base;
+        sib.resize(105, 33);
+        auto mid = ext;
+        mid.resize(140);
+
+        // 7a. Single-sequence: writer lineage is replaced on load(), leaving sib as the sole
+        //     other owner of base's original vote; failed PrivateLongAnchor + trim(140) before
+        //     retire() must still let PrivateTurnClosure (ext) supersede base alongside cold sib.
+        {
+            Store store;
+            configure_sized(store, 6);
+            Store::Lineage lin;
+            check(store.put(cp, {}, PrefixReusePath::PrivateLongAnchor, 90, lin, sized_save(90))
+                      .has_value(),
+                  "prior checkpoint saved");
+            store.trim(lin, 100);
+            check(store.put(base, {}, PrefixReusePath::PrivateTurnClosure, 100, lin, sized_save(100))
+                      .has_value(),
+                  "retire anchor saved");
+            store.trim(lin, 105);
+            check(store.put(sib, {}, PrefixReusePath::PrivateEndpoint, 105, lin, sized_save(105))
+                      .has_value(),
+                  "retire sibling endpoint saved (evicts prior checkpoint)");
+            check(store.load(base, {}, lin, [](auto&, auto, auto) {}).has_value(),
+                  "continuation restored turn-closure");
+            store.trim(lin, 100);
+            check(!store.put(mid, {}, PrefixReusePath::PrivateLongAnchor, 140, lin, sized_save(140)),
+                  "long anchor cannot supersede hot turn-closure");
+            store.trim(lin, 140);
+            check(store.put(ext, {}, PrefixReusePath::PrivateTurnClosure, 150, lin, sized_save(150))
+                      .has_value(),
+                  "continuation supersedes ancestor once cold sibling vote drops");
+            check(!store.index(base, {}) && !store.index(sib, {}) && store.index(ext, {}).has_value(),
+                  "cold sibling and superseded ancestor both replaced by continuation");
+        }
+        // 7b. Fork safety: if a separate live lineage still holds base's original vote,
+        //     base must stay protected even though sib is cold.
+        {
+            Store store;
+            configure_sized(store, 6);
+            Store::Lineage writer, cont;
+            check(store.put(base, {}, PrefixReusePath::PrivateTurnClosure, 100, writer,
+                            sized_save(100))
+                      .has_value(),
+                  "forked retire anchor saved");
+            check(store.put(sib, {}, PrefixReusePath::PrivateEndpoint, 105, writer, sized_save(105))
+                      .has_value(),
+                  "forked retire sibling saved");
+            check(store.load(base, {}, cont, [](auto&, auto, auto) {}).has_value(),
+                  "second lineage restored anchor");
+            check(!store.put(ext, {}, PrefixReusePath::PrivateTurnClosure, 150, cont, sized_save(150)),
+                  "ancestor with live second-lineage vote stays protected");
+            check(store.index(base, {}).has_value() && !store.index(ext, {}),
+                  "live-forked ancestor retained");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -816,6 +1037,7 @@ int main() {
         check_records(root);
         check_cache_file(root);
         check_sharing(root);
+        check_supersede_ancestor();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

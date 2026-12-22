@@ -518,6 +518,9 @@ struct HybridExpertOptions {
     // host memory because the device cache would hold them keep their cache slot for good, so no
     // later miss evicts one and reads it back from the artifact's files.
     bool lock_cache = false;
+    // Host experts, Mistral 5 Nano: zero-lock full-duplex exclusive VRAM<->Host-RAM expert swap
+    // (FXS) with SLRU residency across persistent + lent VRAM slots and pinned host swap slots.
+    bool expert_fxs = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's
@@ -530,11 +533,15 @@ struct HybridExpertOptions {
     // Mistral 5 host experts: keep pinned experts NMR1-compressed (lossless scale-
     // conditioned MXFP4 rANS) in a variable-size host arena and decode them on the GPU
     // into the raw slots, so more experts stay off the NVMe in the same host budget.
+    bool expert_pal1 = false;
+    bool expert_pal2 = false;
     bool expert_rans = false;
     // A directory holding one read-only compressed sidecar a artifact (keyed by artifact
     // identity), built on first use: restarts then skip encoding and cold misses read
     // compressed blobs from it. Empty: encode in memory at every load.
     std::filesystem::path rans_cache;
+    // Sidecar-only NMR2 (S=192) directory for unbacked SSD-only cold experts (never hot RAM/VRAM).
+    std::filesystem::path nmr2_cache;
     std::filesystem::path route_trace;
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the

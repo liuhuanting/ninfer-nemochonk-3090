@@ -33,6 +33,7 @@ private:
         const std::uint8_t* down = nullptr;
         // NMR1 stored sizes of up/down when they hold compressed payloads, else 0.
         std::uint32_t up_rans = 0, down_rans = 0;
+        std::uint32_t up_pal2 = 0, down_pal2 = 0;
         int pairs[4]             = {};
         int size                 = 0;
         std::size_t at           = 0; // its first column of middle_ and rows_

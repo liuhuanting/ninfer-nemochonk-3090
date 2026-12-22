@@ -5,6 +5,7 @@
 #include "models/mistral5/model.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
+#include "core/growable_region.h"
 #include "cuda_availability.h"
 #include "ops/coded_bf16.h"
 #include "ops/common/device_tier.h"
@@ -695,6 +696,149 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
+// A projection that stores relu2 of its rounded product gives project() then activate() bit
+// for bit, on every epilogue a shared-MLP up projection can take: BF16 words (the 1-token fast
+// kernel, project_rows), 6-bit rows at 3072 columns (the verify kernel) and at 768 (its
+// half-warp kernel), and 8-bit rows at 768.
+void fused_activate() {
+    const auto check = [&](const Matrix& m, int rows, int cols, int n) {
+        Array<B> x(std::size_t(n) * cols), want(std::size_t(n) * rows), got(std::size_t(n) * rows);
+        x.random();
+        const k::Projection plain{m, want.p(), rows, false};
+        k::project(&plain, 1, x.p(), cols, n, nullptr);
+        k::activate(want.p(), n * rows, nullptr);
+        const k::Projection fused{m, got.p(), rows, false, true};
+        k::project(&fused, 1, x.p(), cols, n, nullptr);
+        want.load();
+        got.load();
+        expect(std::memcmp(want.host.data(), got.host.data(), want.device.bytes) == 0,
+               "fused relu2 projection differs from project + activate");
+    };
+    Array<B> words(std::size_t(512) * 3072);
+    words.random(.1f);
+    const Matrix bf16{words.p()};
+    check(bf16, 512, 3072, 1);
+    check(bf16, 512, 3072, 3);
+    const auto coded = [&](int rows, int cols, int bits, Array<B>& src, DeviceBuffer& packed) {
+        src.random(.1f);
+        packed = DeviceBuffer(std::size_t(k::rows_bytes(bits, rows, cols)));
+        k::quantize_rows(src.p(), rows, cols, bits, packed.p, nullptr);
+        Matrix m;
+        m.data   = packed.p;
+        m.scales = static_cast<const std::byte*>(packed.p) + k::rows_scale_offset(bits, rows, cols);
+        m.bits   = bits;
+        m.values = std::int64_t(rows) * cols;
+        return m;
+    };
+    Array<B> src6(std::size_t(512) * 3072), src768(std::size_t(256) * 768);
+    DeviceBuffer packed6, packed768;
+    check(coded(512, 3072, 6, src6, packed6), 512, 3072, 2);
+    check(coded(256, 768, 6, src768, packed768), 256, 768, 1);
+    check(coded(256, 768, 8, src768, packed768), 256, 768, 3);
+}
+
+// combine() with the CPU's rows fused in gives take_rows() then combine() bit for bit, for a
+// call mixing cached, missing and CPU pairs; with the CPU flag down it reads only `products`.
+void combine_cpu_rows() {
+    const int n = 3, pairs = n * selected;
+    Array<B> gpu(pairs * latent), cpu(pairs * latent), merged(pairs * latent), norm(latent);
+    Array<B> want(n * latent), got(n * latent), plain(n * latent);
+    Array<float> w(pairs);
+    Array<int> cached(pairs), missing(pairs), flag(1);
+    gpu.random();
+    cpu.random();
+    norm.random();
+    w.random();
+    merged.host = gpu.host;
+    merged.upload();
+    for (int p = 0; p < pairs; ++p) {
+        cached[p]  = p % 3 == 0 ? p : -1;
+        missing[p] = p % 3 == 1 ? p : -1;
+    }
+    cached.upload();
+    missing.upload();
+    flag[0] = 1;
+    flag.upload();
+    Layer layer{};
+    layer.latent_norm = norm.p();
+    k::take_rows(cpu.p(), merged.p(), cached.p(), missing.p(), flag.p(), n, nullptr);
+    k::combine(layer, merged.p(), w.p(), want.p(), n, nullptr);
+    k::combine(layer, gpu.p(), w.p(), got.p(), n, nullptr, cpu.p(), cached.p(), missing.p(),
+               flag.p());
+    want.load();
+    got.load();
+    expect(std::memcmp(want.host.data(), got.host.data(), want.device.bytes) == 0,
+           "fused take->combine differs from take_rows + combine");
+    flag[0] = 0;
+    flag.upload();
+    k::combine(layer, gpu.p(), w.p(), plain.p(), n, nullptr);
+    k::combine(layer, gpu.p(), w.p(), got.p(), n, nullptr, cpu.p(), cached.p(), missing.p(),
+               flag.p());
+    plain.load();
+    got.load();
+    expect(std::memcmp(plain.host.data(), got.host.data(), plain.device.bytes) == 0,
+           "combine with the CPU flag down differs from plain combine");
+}
+
+// The flag-wait fused narrow call gives the two-kernel call's rows bit for bit -- twice in a
+// row on the same counters, which reset themselves as a captured graph's replay needs -- with
+// experts repeated across tokens and pairs left to another stage (an ID of -1, whose rows keep
+// the sentinel both ways). A sparse stage fuses too.
+void fused_narrow() {
+    constexpr int bytes = latent * width / 32 * 17;
+    const int used = 6;
+    Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
+    for (auto* u : {&up, &down}) {
+        for (std::size_t i = 0; i < u->host.size(); ++i) {
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+        }
+        u->upload();
+    }
+    Layer layer{};
+    layer.w1 = up.p();
+    layer.w2 = down.p();
+    Array<int> counters(2 * k::fused_max_pairs);
+    counters.upload(); // zero, as the executor keeps them
+    const auto run = [&](int n, bool sparse) {
+        const int pairs = n * selected;
+        Array<int> ids(pairs);
+        Array<B> x(n * latent), mid_a(pairs * width), mid_b(pairs * width), y_a(pairs * latent),
+            y_b(pairs * latent);
+        for (int p = 0; p < pairs; ++p) { ids[p] = p % 5 == 4 ? -1 : (p / 3) % used; }
+        ids.upload();
+        x.random();
+        const auto sentinel = [](Array<B>& a) {
+            for (auto& v : a.host) { v = B(-7.25f); }
+            a.upload();
+        };
+        sentinel(mid_a);
+        sentinel(y_a);
+        k::narrow_experts(layer, nullptr, experts, ids.p(), x.p(), mid_a.p(), y_a.p(), n, nullptr,
+                          sparse);
+        mid_a.load();
+        y_a.load();
+        for (int again = 0; again < 2; ++again) {
+            sentinel(mid_b);
+            sentinel(y_b);
+            k::narrow_experts(layer, nullptr, experts, ids.p(), x.p(), mid_b.p(), y_b.p(), n,
+                              nullptr, sparse, nullptr, counters.p());
+            mid_b.load();
+            y_b.load();
+            expect(std::memcmp(mid_a.host.data(), mid_b.host.data(), mid_a.device.bytes) == 0,
+                   "fused narrow up products differ from the two-kernel call's");
+            expect(std::memcmp(y_a.host.data(), y_b.host.data(), y_a.device.bytes) == 0,
+                   "fused narrow down products differ from the two-kernel call's");
+            counters.load();
+            expect(std::all_of(counters.host.begin(), counters.host.end(),
+                               [](int v) { return v == 0; }),
+                   "fused narrow counters are not back to zero");
+        }
+    };
+    run(2, false);
+    run(1, true);
+    run(4, false);
+}
+
 // The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
 // a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
 // kernel's FP16 products).
@@ -1378,6 +1522,87 @@ void prompt_span_borrow_math() {
            "prompt-span borrow: free memory beyond keep counts when the cache is all locked");
     expect(!prompt_span_borrow_fits(1, 100 * mib, 200 * mib, 0, 512 * mib),
            "prompt-span borrow: locked past the cache leaves nothing to borrow");
+
+    // Idle fixed-VA tail lending at late context (215K and 256K boundaries on RTX 3090).
+    const std::uint64_t keep = 512 * mib;
+    const std::uint64_t trail = 190 * mib;
+    const std::uint64_t logits_tail_1 = 126 * mib; // rows=1, first=0
+    const std::uint64_t full_span = 392 * mib;     // 288 MiB streams + 104 MiB words
+    const std::uint64_t tail_10054 = 282 * mib;    // ceil(10054 * 36864, 2 MiB) - 72 MiB
+    const std::uint64_t locked = 13932 * mib;
+    const std::uint64_t cache_215k = 14052 * mib;  // 120 MiB shrinkable at ~215K
+
+    // Exact-fit and just-short with loanable backing.
+    expect(prompt_span_borrow_fits(310 * mib, cache_215k, locked, keep, keep, trail),
+           "prompt-span borrow: exact fit with 190 MiB idle trail");
+    expect(!prompt_span_borrow_fits(310 * mib + 1, cache_215k, locked, keep, keep, trail),
+           "prompt-span borrow: just short past shrinkable + idle trail");
+    expect(prompt_span_loan_needed(full_span, cache_215k, locked, 513 * mib, keep) == 271 * mib,
+           "prompt-span loan: only the deficit past shrinkable + free-keep is lent");
+    expect(prompt_span_loan_needed(100 * mib, cache_215k, locked, 513 * mib, keep) == 0,
+           "prompt-span loan: no loan when shrinkable cache covers the borrow");
+    // 10,054-token tail at 215K with words (386 MiB) and without words (282 MiB).
+    expect(prompt_span_borrow_fits(tail_10054 + 104 * mib, cache_215k, locked, 513 * mib, keep,
+                                   trail + logits_tail_1),
+           "prompt-span borrow: 10054-token tail + words fits at 215K with idle loans");
+    expect(prompt_span_borrow_fits(tail_10054, cache_215k, locked, 513 * mib, keep, trail),
+           "prompt-span borrow: 10054-token tail streams fit at 215K with trail loan alone");
+    // 262,144-position boundary (cache shrunk to locked, 0 MiB shrinkable).
+    expect(prompt_span_borrow_fits(288 * mib, locked, locked, 513 * mib, keep,
+                                   trail + logits_tail_1),
+           "prompt-span borrow: 10240-token streams fit at 262144 with trail + logits loans");
+    expect(!prompt_span_borrow_fits(full_span, locked, locked, 513 * mib, keep,
+                                    trail + logits_tail_1),
+           "prompt-span borrow: words tail drops cleanly at 262144 while streams stay intact");
+    // Genuine low-memory fallback: free below keep counts as zero headroom; full logits busy.
+    expect(!prompt_span_borrow_fits(216 * mib, locked, locked, 473 * mib, keep, trail),
+           "prompt-span borrow: 8192-token streams refused when only 190 MiB trail is idle");
+    expect(prompt_span_borrow_fits(144 * mib, locked, locked, 473 * mib, keep, trail),
+           "prompt-span borrow: falls back to 6144-token span under low memory");
+    expect(!prompt_span_borrow_fits(72 * mib, locked, locked, 473 * mib, keep, 0),
+           "prompt-span borrow: zero headroom and zero loans falls back to single chunk");
+    // Ultra-wide 2-span ~108K (54 chunks = 110,592 tokens, ~3816 MiB streams + 104 MiB words):
+    // fits cleanly in zero-lock (FXS) dynamic slots even at 215K, and falls back under locked floor.
+    const std::uint64_t wide_108k_borrow = 3816 * mib + 104 * mib;
+    expect(prompt_span_borrow_fits(wide_108k_borrow, cache_215k, 0, keep, keep, 0),
+           "prompt-span borrow: 108K 2-span fits in zero-lock dynamic slots at 215K");
+    expect(!prompt_span_borrow_fits(wide_108k_borrow, cache_215k, locked, 513 * mib, keep,
+                                    trail + logits_tail_1),
+           "prompt-span borrow: 108K 2-span respects locked floor and falls back cleanly");
+    // Fixed-VA release/reuse: unmapping the tail preserves VA and resident prefix bytes.
+    if (ninfer::vmm::granularity(0) != 0) {
+        ninfer::GrowableRegion region(16 * mib, {.device = 0});
+        expect(region.map(0, region.bytes()), "loanable test: initial map failed");
+        const std::size_t g = region.granule();
+        void* const va = region.data();
+        const unsigned char sentinel = 0x5A;
+        expect(cudaMemset(va, sentinel, g) == cudaSuccess, "loanable test: write sentinel failed");
+        expect(cudaDeviceSynchronize() == cudaSuccess, "loanable test: sync before unmap failed");
+        region.unmap(g, region.bytes() - g);
+        expect(region.data() == va && region.mapped_bytes() == g,
+               "loanable test: unmap tail changed VA or resident prefix");
+        {
+            ninfer::GrowableRegion scratch(region.bytes() - g, {.device = 0});
+            expect(scratch.map(0, scratch.bytes()), "loanable test: reuse map failed");
+            expect(cudaMemset(scratch.data(), 0xA5, scratch.bytes()) == cudaSuccess,
+                   "loanable test: scratch write failed");
+            expect(cudaDeviceSynchronize() == cudaSuccess,
+                   "loanable test: sync before scratch unmap failed");
+        }
+        expect(region.map(0, region.bytes()), "loanable test: restore map failed");
+        expect(region.data() == va && region.mapped_bytes() == region.bytes(),
+               "loanable test: restore changed VA or mapped size");
+        unsigned char got = 0;
+        expect(cudaMemcpy(&got, va, 1, cudaMemcpyDeviceToHost) == cudaSuccess && got == sentinel,
+               "loanable test: resident prefix corrupted across lend/reuse/restore");
+        expect(cudaMemset(static_cast<unsigned char*>(va) + g, 0x3C, region.bytes() - g) ==
+                   cudaSuccess,
+               "loanable test: restored tail not writable");
+        unsigned char tail_got = 0;
+        expect(cudaMemcpy(&tail_got, static_cast<unsigned char*>(va) + region.bytes() - 1, 1,
+                          cudaMemcpyDeviceToHost) == cudaSuccess && tail_got == 0x3C,
+               "loanable test: restored tail readback mismatch");
+    }
 }
 
 int main() {
@@ -1423,6 +1648,9 @@ int main() {
         }
         routing();
         selection_parity();
+        fused_activate();
+        combine_cpu_rows();
+        fused_narrow();
         products(1, selected);
         products(6, 14);
         products(190, 14);

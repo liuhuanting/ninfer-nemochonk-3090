@@ -125,9 +125,69 @@ struct FixedWorkspace {
     std::size_t reclaimable() const { return region ? region.bytes() - resident : 0; }
 };
 
+// A fixed-VA buffer backed at rest whose provably idle tail granules can be lent temporarily to a
+// wide prompt span and restored at the same VAs on return (preserving CUDA Graph pointers).
+struct LoanableBuffer {
+    DeviceBuffer owned;
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0;      // logical bytes
+    std::size_t lent_bytes = 0; // physical tail bytes currently unmapped
+
+    void reset(std::size_t n, bool loanable, int device, const char* what) {
+        bytes = n;
+        lent_bytes = 0;
+        p = nullptr;
+        owned = {};
+        region = {};
+        if (!n) { return; }
+        if (loanable) {
+            region = GrowableRegion(n, {.device = device});
+            if (!region.map(0, region.bytes())) {
+                throw DeviceMemoryExhausted(std::string("Mistral 5 Nano: cannot back ") + what);
+            }
+            p = region.data();
+        } else {
+            owned = DeviceBuffer(n);
+            p = owned.p;
+        }
+    }
+
+    std::size_t lendable(std::size_t keep_bytes = 0) const noexcept {
+        if (!region) { return 0; }
+        const std::size_t g = region.granule();
+        const std::size_t keep = std::min(region.bytes(), (keep_bytes + g - 1) / g * g);
+        const std::size_t mapped = region.bytes() - lent_bytes;
+        return mapped > keep ? mapped - keep : 0;
+    }
+
+    std::size_t lend(std::size_t want, std::size_t keep_bytes = 0) {
+        if (!region || !want) { return 0; }
+        const std::size_t g = region.granule();
+        const std::size_t avail = lendable(keep_bytes);
+        const std::size_t take = std::min(avail, (want + g - 1) / g * g);
+        if (!take) { return 0; }
+        region.unmap(region.bytes() - lent_bytes - take, take);
+        lent_bytes += take;
+        return take;
+    }
+
+    std::size_t missing() const noexcept {
+        return region ? region.unmapped_bytes(0, region.bytes()) : 0;
+    }
+
+    bool restore() {
+        if (!region || !lent_bytes) { return true; }
+        if (!region.map(0, region.bytes())) { return false; }
+        lent_bytes = 0;
+        return true;
+    }
+};
+
 struct Sequence {
     std::uint32_t position{};
     std::uint32_t proposed{};
+    std::uint32_t image_floor{};
     std::size_t trail_offset{};
     Caches kv;
     DeviceBuffer recurrence, checkpoint, image;
@@ -196,9 +256,12 @@ struct Executor::Impl {
         void* p           = nullptr;
         std::size_t bytes = 0;
     };
-    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, indices;
+    DeviceBuffer handle_workspace, workspace_arena, tokens, position, indices;
+    LoanableBuffer logits;
     FixedWorkspace streams;
     DeviceBuffer weights, branch, routing;
+    DeviceBuffer fused_flags; // a fused narrow call's arrived/done counters (kernels.h)
+    bool fused_narrow = true; // NINFER_NO_FUSED_NARROW keeps a stage's two launches
     BufferView scratch, scores, top, router;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
@@ -212,6 +275,7 @@ struct Executor::Impl {
         cudaStream_t stream = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        DeviceBuffer fused_flags; // its fused narrow call's counters, as rank 0's
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
@@ -281,9 +345,16 @@ struct Executor::Impl {
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     bool span_borrow                           = false;
+    bool prompt_active                         = false;
+    bool span_held                             = false;
+    std::uint32_t held_slot                    = 0;
+    std::uint32_t held_n                       = 0;
+    bool held_words                            = false;
+    std::size_t held_logits_keep               = 0;
+    bool held_trail_idle                       = false;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
-    DeviceBuffer verification_trail;
+    LoanableBuffer verification_trail;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -326,8 +397,10 @@ struct Executor::Impl {
           growing(!m.banks.empty() && !options.expert_cache_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
+        fused_narrow = std::getenv("NINFER_NO_FUSED_NARROW") == nullptr;
         if (options.trail_rows) {
-            verification_trail = DeviceBuffer(std::size_t(options.trail_rows) * recurrent_bytes());
+            verification_trail.reset(std::size_t(options.trail_rows) * recurrent_bytes(), growing,
+                                     device.rank(0).device, "the verification trail");
             memory.trail_bytes = verification_trail.bytes;
             memory.kv_bytes += memory.trail_bytes;
             kv_fixed += memory.trail_bytes;
@@ -357,9 +430,9 @@ struct Executor::Impl {
             memory.workspace_bytes += bytes;
         };
         auto reserve_fixed     = [&](FixedWorkspace& block, std::size_t bytes,
-                                 std::size_t baseline) {
+                                 std::size_t baseline, bool lazy) {
             block.reset(bytes, baseline, device.rank(0).device);
-            memory.workspace_bytes += bytes;
+            memory.workspace_bytes += lazy ? block.resident : bytes;
         };
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
@@ -384,8 +457,10 @@ struct Executor::Impl {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(branch, recurrent_bytes());
-        reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
-        reserve(position, kSpanChunks * sizeof(int));
+        logits.reset(std::size_t(kMaxLogitRows) * vocab * sizeof(B), growing,
+                     device.rank(0).device, "logits");
+        memory.workspace_bytes += logits.bytes;
+        reserve(position, std::max(kSpanChunks, prompt_span_max_chunks_cap) * sizeof(int));
         reserve(indices, n * selected * sizeof(int));
         reserve(weights, n * selected * sizeof(float));
         // Alias strictly non-overlapping per-phase buffers inside one fixed-VA arena so CUDA
@@ -441,6 +516,8 @@ struct Executor::Impl {
             top    = {arena_base + top_off, top_bytes};
         }
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
+        reserve(fused_flags, 2 * kernels::fused_max_pairs * sizeof(int));
+        fused_flags.fill();
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
@@ -479,10 +556,18 @@ struct Executor::Impl {
         const std::uint64_t planned_reclaim = prompt_span_reclaim(
             model, options.prefill_chunk, options.max_context, slot, device.rank(0).device);
         span_borrow = growing && planned_reclaim != 0;
+        std::uint32_t target_span_chunks = prompt_span_wide_chunks;
+        if (const char* env = std::getenv("NINFER_MAX_SPAN_CHUNKS")) {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env, &end, 10);
+            if (end != env && parsed >= prompt_span_chunks && parsed <= prompt_span_max_chunks_cap) {
+                target_span_chunks = static_cast<std::uint32_t>(parsed);
+            }
+        }
         span_tokens = span_borrow
                           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                 options.max_context,
-                                prompt_span_chunks * std::uint64_t(options.prefill_chunk)))
+                                std::uint64_t(target_span_chunks) * std::uint64_t(options.prefill_chunk)))
                           : plan_span();
         if (m.coded) {
             const std::int64_t band =
@@ -492,24 +577,32 @@ struct Executor::Impl {
                 std::size_t(std::max(m.coded_values, band)) * sizeof(B);
             const std::size_t full =
                 std::size_t(std::max({m.coded_values, band, span})) * sizeof(B);
-            reserve_fixed(words, full, baseline);
+            reserve_fixed(words, full, baseline, span_borrow);
         }
         if (m.rows)
             row_stage = std::make_unique<PinnedHostBuffer>(EmbeddingRows::batch * hidden * 2);
         reserve(tokens, span_tokens * sizeof(int));
         reserve_fixed(streams, span_tokens * span_row,
-                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row);
-        const std::uint64_t reclaim = streams.reclaimable() + words.reclaimable();
-        if (span_borrow && reclaim != planned_reclaim) {
+                      std::size_t(std::min(span_tokens, options.prefill_chunk)) * span_row,
+                      span_borrow);
+        const std::uint64_t baseline_span_tokens = std::min<std::uint64_t>(
+            options.max_context, std::uint64_t(prompt_span_chunks) * std::uint64_t(options.prefill_chunk));
+        const std::uint64_t baseline_reclaim =
+            streams.borrow_bytes(baseline_span_tokens * span_row) + words.reclaimable();
+        if (span_borrow && baseline_reclaim != planned_reclaim) {
             throw std::logic_error("Mistral 5 Nano: prompt-span reclaim differs from its pinning plan");
         }
         if (span_borrow) {
             words_active = words.baseline;
             std::fprintf(stderr,
-                         "Mistral 5: prompt-span fixed-VA borrow %llu bytes (%.0f MiB; "
-                         "streams %zu, words %zu)\n",
-                         static_cast<unsigned long long>(reclaim), double(reclaim) / 1048576,
-                         streams.reclaimable(), words.reclaimable());
+                         "Mistral 5: prompt-span fixed-VA borrow up to %u tokens (%u chunks; "
+                         "VA tail %.0f MiB: streams %.0f MiB, words %.0f MiB; baseline reclaim %.0f MiB)\n",
+                         span_tokens,
+                         (span_tokens + options.prefill_chunk - 1u) / options.prefill_chunk,
+                         double(streams.reclaimable() + words.reclaimable()) / 1048576.0,
+                         double(streams.reclaimable()) / 1048576.0,
+                         double(words.reclaimable()) / 1048576.0,
+                         double(baseline_reclaim) / 1048576.0);
         } else {
             streams.map_all();
             words.map_all();
@@ -528,6 +621,8 @@ struct Executor::Impl {
                 peer.local        = DeviceBuffer(n * selected * sizeof(int));
                 peer.intermediate = DeviceBuffer(n * selected * width * sizeof(B));
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes(int(n)));
+                peer.fused_flags  = DeviceBuffer(2 * kernels::fused_max_pairs * sizeof(int));
+                peer.fused_flags.fill();
             }
         }
         if (growing) {
@@ -557,6 +652,12 @@ struct Executor::Impl {
             transport.tier.cost_aware = true;
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
+            if (options.expert_fxs && model.fxs_host && ranges.empty()) {
+                transport.fxs           = true;
+                transport.fxs_pal1_vram = model.expert_pal1;
+                transport.fxs_host      = model.fxs_host.get();
+                transport.lock_primed   = false;
+            }
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             if (growing) { transport.keep_free_bytes += kKvHeadroom; }
@@ -601,6 +702,7 @@ struct Executor::Impl {
     }
 
     ~Impl() {
+        try { release_held_span(); } catch (...) {}
         if (growing) { (void)ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
@@ -632,7 +734,7 @@ struct Executor::Impl {
             if (options.sequences == 1 && options.expert_lock && ranges.empty())
                 for (auto& expert : layer.experts)
                     for (auto& blob : expert)
-                        if (!blob.stored_bytes)
+                        if (!blob.stored_bytes && !blob.pal2_bytes)
                             blob.movable_pin = const_cast<void*>(blob.pinned);
             sources.push_back(std::move(layer));
         }
@@ -685,8 +787,25 @@ struct Executor::Impl {
             const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            if (free < need + keep) {
+                if (span_held) {
+                    const auto memory = delivery->memory();
+                    const std::uint64_t shrinkable =
+                        memory.cache_bytes > memory.locked_bytes
+                            ? memory.cache_bytes - memory.locked_bytes
+                            : 0;
+                    if (need + keep - free > shrinkable) {
+                        release_held_span();
+                        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                    }
+                }
+                if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            }
             while (!apply()) {
+                if (span_held) {
+                    release_held_span();
+                    continue;
+                }
                 if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
                     count_backed();
                     throw DeviceMemoryExhausted(
@@ -715,11 +834,25 @@ struct Executor::Impl {
     // fits with it; one chunk when no wider span fits. A refused full span still runs in the
     // widest spans that fit, so a layer's bank fills once a span instead of once a chunk; a
     // span without the words tail only re-decodes its coded matrices per chunk.
-    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n) {
+    std::size_t logits_keep_bytes(std::uint32_t rows, std::uint32_t first) const noexcept {
+        return (std::size_t(first) + rows) * vocab * sizeof(B);
+    }
+
+    bool trail_idle_for_span(bool verifies) const noexcept {
+        return !verifies &&
+               std::none_of(sequences.begin(), sequences.end(),
+                            [](const Sequence& s) { return s.proposed > 1; });
+    }
+
+    std::pair<std::uint32_t, bool> span_that_fits(std::uint32_t n, std::uint32_t rows,
+                                                  std::uint32_t first, bool verifies) {
         const std::uint32_t chunk = options.prefill_chunk;
         if (!span_borrow || n <= chunk) { return {n, true}; }
-        const auto memory        = delivery->memory();
-        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const auto memory            = delivery->memory();
+        const std::uint64_t keep     = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::uint64_t loanable =
+            (trail_idle_for_span(verifies) ? verification_trail.lendable() : 0) +
+            logits.lendable(logits_keep_bytes(rows, first));
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const auto fits = [&](std::uint32_t tokens, bool with_words) {
@@ -727,7 +860,7 @@ struct Executor::Impl {
                 streams.borrow_bytes(std::size_t(tokens) * span_row) +
                 (with_words ? words.borrow_bytes(words.bytes) : 0);
             return prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
-                                           keep);
+                                           keep, loanable);
         };
         if (fits(n, true)) { return {n, true}; }
         if (fits(n, false)) { return {n, false}; }
@@ -741,59 +874,135 @@ struct Executor::Impl {
 
     // Map a wide span's fixed-VA tails after its KV rows are backed. The borrow must fit beside
     // the locked profile experts (prompt_span_borrow_fits: backed KV already shrank the cache in
-    // back(), so only the borrow itself is charged); otherwise step() runs the widest spans that
-    // fit, or ordinary chunks from the permanently resident prefix, without changing their
-    // arithmetic.
-    bool borrow_span(std::uint32_t n, bool with_words) {
+    // back(), so only the borrow itself is charged); when shrinkable cache and free headroom alone
+    // fall short, provably idle fixed-VA tails (verification_trail when no sequence has an
+    // uncommitted verification round, and logits past first + rows) are lent for the span and
+    // restored in give_back_span() on both success and failure.
+    bool borrow_span(std::uint32_t slot, std::uint32_t n, bool with_words, std::uint32_t rows,
+                     std::uint32_t first, bool verifies) {
         if (!span_borrow) { return true; }
         const std::size_t stream_bytes = streams.borrow_bytes(std::size_t(n) * span_row);
-        const std::size_t word_bytes = with_words ? words.borrow_bytes(words.bytes) : 0;
-        const std::uint64_t borrow = stream_bytes + word_bytes;
-        const auto memory = delivery->memory();
-        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::size_t word_bytes   = with_words ? words.borrow_bytes(words.bytes) : 0;
+        const std::uint64_t borrow     = stream_bytes + word_bytes;
+        const auto memory              = delivery->memory();
+        const std::uint64_t keep       = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const bool trail_idle          = trail_idle_for_span(verifies);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free,
-                                     keep)) {
+        std::size_t keep_logits = logits_keep_bytes(rows, first);
+        if (prompt_active && !verifies && rows == 0 && logits.region) {
+            const std::size_t keep_one = logits_keep_bytes(1, 0);
+            const std::uint64_t loan_one =
+                (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_one);
+            if (prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free, keep,
+                                        loan_one)) {
+                keep_logits = keep_one;
+            }
+        }
+        const std::uint64_t loanable =
+            (trail_idle ? verification_trail.lendable() : 0) + logits.lendable(keep_logits);
+        if (!prompt_span_borrow_fits(borrow, memory.cache_bytes, memory.locked_bytes, free, keep,
+                                     loanable)) {
             words_active = words.baseline;
             std::fprintf(stderr,
                          "Mistral 5: prompt-span borrow refused at %u tokens (borrow %llu > "
-                         "cache %llu - locked %llu + free %llu - keep %llu); using smaller spans\n",
+                         "cache %llu - locked %llu + free %llu - keep %llu + loan %llu); "
+                         "using smaller spans\n",
                          n, static_cast<unsigned long long>(borrow),
                          static_cast<unsigned long long>(memory.cache_bytes),
                          static_cast<unsigned long long>(memory.locked_bytes),
                          static_cast<unsigned long long>(free),
-                         static_cast<unsigned long long>(keep));
+                         static_cast<unsigned long long>(keep),
+                         static_cast<unsigned long long>(loanable));
             return false;
         }
-        const std::uint64_t need = borrow + keep;
-        while (free < need) {
-            const auto freed = delivery->shrink_cache(
-                std::max<std::uint64_t>(need - free, 64ULL << 20));
-            if (!freed) { break; }
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t loan_want =
+            prompt_span_loan_needed(borrow, memory.cache_bytes, memory.locked_bytes, free, keep);
+        bool synced_for_loan = false;
+        std::uint64_t total_lent = 0;
+        const auto lend_up_to = [&](std::uint64_t want) {
+            if (!want || total_lent >= borrow) { return; }
+            want = std::min<std::uint64_t>(want, borrow - total_lent);
+            if (!synced_for_loan) {
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                synced_for_loan = true;
+            }
+            std::uint64_t lent = 0;
+            if (trail_idle) { lent += verification_trail.lend(want); }
+            if (lent < want) { lent += logits.lend(want - lent, keep_logits); }
+            total_lent += lent;
+        };
+        try {
+            if (loan_want) {
+                lend_up_to(loan_want);
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            const std::uint64_t need = borrow + keep;
+            const std::uint64_t shrinkable =
+                memory.cache_bytes > memory.locked_bytes ? memory.cache_bytes - memory.locked_bytes
+                                                         : 0;
+            std::uint64_t shrunk = 0;
+            while (free < need && shrunk < shrinkable) {
+                const std::uint64_t want =
+                    std::min<std::uint64_t>(need - free, shrinkable - shrunk);
+                const auto freed = delivery->shrink_cache(want);
+                if (!freed) { break; }
+                shrunk += freed;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free < need) {
+                lend_up_to(need - free);
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free < need || !streams.borrow(std::size_t(n) * span_row) ||
+                (with_words && !words.borrow(words.bytes))) {
+                give_back_span();
+                (void)cudaGetLastError();
+                std::fprintf(
+                    stderr, "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
+                    n);
+                return false;
+            }
+        } catch (...) {
+            try { give_back_span(); } catch (...) {}
+            throw;
         }
-        if (!streams.borrow(std::size_t(n) * span_row) ||
-            (with_words && !words.borrow(words.bytes))) {
-            streams.release();
-            words.release();
-            words_active = words.baseline;
-            (void)cudaGetLastError();
-            delivery->grow_cache();
-            std::fprintf(stderr,
-                         "Mistral 5: prompt-span borrow could not map %u tokens; using chunks\n",
-                         n);
-            return false;
-        }
-        words_active = with_words ? words.bytes : words.baseline;
+        words_active     = with_words ? words.bytes : words.baseline;
+        span_held        = true;
+        held_slot        = slot;
+        held_n           = n;
+        held_words       = with_words;
+        held_logits_keep = keep_logits;
+        held_trail_idle  = trail_idle;
         return true;
     }
 
+    void release_held_span() {
+        if (span_held) { give_back_span(); }
+    }
+
     void give_back_span() {
+        span_held        = false;
+        held_slot        = 0;
+        held_n           = 0;
+        held_words       = false;
+        held_logits_keep = 0;
+        held_trail_idle  = false;
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         streams.release();
         words.release();
         words_active = words.baseline;
+        const auto restore_buffer = [&](LoanableBuffer& buf, const char* what) {
+            while (!buf.restore()) {
+                const std::size_t missing = buf.missing();
+                if (!delivery || !delivery->shrink_cache(missing)) {
+                    throw DeviceMemoryExhausted(
+                        std::string("Mistral 5 Nano: cannot restore ") + what);
+                }
+            }
+        };
+        restore_buffer(logits, "logits");
+        restore_buffer(verification_trail, "the verification trail");
         delivery->grow_cache();
     }
 
@@ -1268,22 +1477,27 @@ struct Executor::Impl {
         }
     }
 
+    int* fused_counters() {
+        return fused_narrow ? static_cast<int*>(fused_flags.p) : nullptr;
+    }
+
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
     // number): a narrow call's in two stages around the transfer of the missing experts.
     static void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
-                              void* workspace, int n, cudaStream_t on) {
-        const auto table = from.tables(l.bank);
+                              void* workspace, int n, cudaStream_t on, int* fused_counters) {
+        const auto table     = from.tables(l.bank);
+        const auto pal2_mask = from.pal2_mask(l.bank);
         if (narrow(n)) {
             kernels::narrow_experts(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                    on);
+                                    on, false, pal2_mask, fused_counters);
             from.await(on);
             kernels::narrow_experts(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                    on, true);
+                                    on, true, pal2_mask, fused_counters);
         } else {
             from.await(on);
             kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,
-                                     n, on);
+                                     n, on, pal2_mask, fused_counters);
         }
     }
 
@@ -1309,15 +1523,24 @@ struct Executor::Impl {
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
-                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream,
+                          fused_narrow ? static_cast<int*>(peer.fused_flags.p) : nullptr);
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? 12288 : width;
-        linear(l.up, x, tmp, dim, hidden, n);
-        kernels::activate(tmp, n * dim, stream);
+        // A few tokens take project() in linear() anyway: its store applies the shared MLPs'
+        // relu2() to the rounded product itself, bit for bit what activate() would rewrite.
+        // Wider calls keep linear() + activate() (a cuBLAS store has no epilogue to fuse into).
+        if (n <= kernels::projection_tokens) {
+            const kernels::Projection up{l.up, tmp, dim, false, true};
+            kernels::project(&up, 1, x, hidden, n, stream);
+        } else {
+            linear(l.up, x, tmp, dim, hidden, n);
+            kernels::activate(tmp, n * dim, stream);
+        }
         linear(l.down, tmp, y, hidden, dim, n);
     }
 
@@ -1326,7 +1549,11 @@ struct Executor::Impl {
     void finish_delivery(const Layer& l, B* sum, B* routed, B* products, int n) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
-        if (call.cpu) {
+        // On one device combine() reads the CPU's rows itself (the take_rows predicate), so the
+        // copy into `products` goes away. With peer ranges the gathered rows must overwrite the
+        // CPU's in `products` first, so the copy stays there.
+        const bool fused_take = call.cpu && ranges.empty();
+        if (call.cpu && !fused_take) {
             kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
                                call.cpu, n, stream);
         }
@@ -1338,7 +1565,13 @@ struct Executor::Impl {
                                      int(ranges[r].first), int(ranges[r].second), n, stream);
             }
         }
-        kernels::combine(l, products, share, sum, n, stream);
+        if (fused_take) {
+            kernels::combine(l, products, share, sum, n, stream,
+                             static_cast<const B*>(call.products), call.cached_ids,
+                             call.missing_ids, call.cpu);
+        } else {
+            kernels::combine(l, products, share, sum, n, stream);
+        }
         linear(l.expand, sum, routed, hidden, latent, n);
     }
 
@@ -1348,14 +1581,15 @@ struct Executor::Impl {
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * selected * width;
         if (!delivery) {
-            kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream);
+            kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream,
+                         fused_counters());
             linear(l.expand, sum, routed, hidden, latent, n);
             return;
         }
         // A narrow call's experts at hand run while the others arrive or the CPU computes them.
         held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
                       ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                      products, routing.p, n, stream);
+                      products, routing.p, n, stream, fused_counters());
         finish_delivery(l, sum, routed, products, n);
     }
 
@@ -1392,7 +1626,7 @@ struct Executor::Impl {
         const auto* ids = static_cast<const int*>(indices.p);
         held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
                       ranges.empty() ? ids : static_cast<const int*>(local.p), b.down, b.tmp,
-                      b.products, routing.p, n, stream);
+                      b.products, routing.p, n, stream, fused_counters());
         std::swap(stream, side.stream);
     }
 
@@ -1688,36 +1922,63 @@ struct Executor::Impl {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
+        const int n         = int(input.size());
+        const bool borrowed = n > int(options.prefill_chunk) && span_borrow;
+        if (!borrowed) { release_held_span(); }
         back(seq, seq.position + std::uint32_t(input.size()));
-        const int n = int(input.size());
-        if (n > int(options.prefill_chunk) && span_borrow) {
-            const auto [piece, with_words] = span_that_fits(std::uint32_t(n));
-            if (piece < std::uint32_t(n) || !borrow_span(n, with_words)) {
-                const int step_tokens =
-                    int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
-                if (piece < std::uint32_t(n)) {
-                    std::fprintf(stderr,
-                                 "Mistral 5: prompt-span borrow fits %u of %u tokens; running "
-                                 "in spans of %d\n",
-                                 piece, std::uint32_t(n), step_tokens);
+        if (borrowed) {
+            const bool trail_idle  = trail_idle_for_span(verifies);
+            const std::size_t need_logits = logits_keep_bytes(rows, first);
+            const bool reuse_held =
+                span_held && held_slot == slot && !verifies && std::uint32_t(n) <= held_n &&
+                need_logits <= held_logits_keep && trail_idle == held_trail_idle;
+            if (reuse_held) {
+                words_active = held_words ? words.bytes : words.baseline;
+            } else {
+                release_held_span();
+                const auto [piece, with_words] =
+                    span_that_fits(std::uint32_t(n), rows, first, verifies);
+                if (piece < std::uint32_t(n) ||
+                    !borrow_span(slot, n, with_words, rows, first, verifies)) {
+                    const int step_tokens =
+                        int(piece < std::uint32_t(n) ? piece : options.prefill_chunk);
+                    if (piece < std::uint32_t(n)) {
+                        std::fprintf(stderr,
+                                     "Mistral 5: prompt-span borrow fits %u of %u tokens; running "
+                                     "in spans of %d\n",
+                                     piece, std::uint32_t(n), step_tokens);
+                    }
+                    for (int row = 0; row < n; row += step_tokens) {
+                        const int m     = std::min(n - row, step_tokens);
+                        const bool last = row + m == n;
+                        step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
+                             last ? first : 0, verifies);
+                    }
+                    return;
                 }
-                for (int row = 0; row < n; row += step_tokens) {
-                    const int m = std::min(n - row, step_tokens);
-                    const bool last = row + m == n;
-                    step(slot, input.subspan(std::size_t(row), std::size_t(m)), last ? rows : 0,
-                         last ? first : 0, verifies);
-                }
-                return;
             }
         }
+        struct SpanGuard {
+            Impl* self;
+            bool active;
+            ~SpanGuard() {
+                if (!active) { return; }
+                try { self->give_back_span(); }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr, "Mistral 5: failed to give back span: %s\n", e.what());
+                }
+            }
+        } span_guard{this, borrowed};
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
-        std::array<int, kSpanChunks> at{};
-        for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
+        const std::uint32_t step_chunks = std::max<std::uint32_t>(
+            kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
+        std::array<int, prompt_span_max_chunks_cap> at{};
+        for (std::uint32_t i = 0; i < step_chunks; ++i) {
             at[i] = int(seq.position + i * options.prefill_chunk);
         }
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
         const int staged = stage_rows(input);
         if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
@@ -1726,7 +1987,12 @@ struct Executor::Impl {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first), staged);
         }
-        if (n > int(options.prefill_chunk) && span_borrow) { give_back_span(); }
+        if (borrowed) {
+            const bool keep_span_after =
+                prompt_active && !verifies && rows == 0 && trail_idle_for_span(verifies);
+            span_guard.active = false;
+            if (!keep_span_after) { give_back_span(); }
+        }
         seq.position += std::uint32_t(input.size());
     }
 
@@ -1787,6 +2053,12 @@ struct Executor::Impl {
     }
 
     void copy(const DeviceBuffer& src, DeviceBuffer& dst, std::size_t bytes, std::size_t from = 0) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void copy(const LoanableBuffer& src, DeviceBuffer& dst, std::size_t bytes,
+              std::size_t from = 0) {
         CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
                                    cudaMemcpyDeviceToDevice, stream));
     }
@@ -1872,6 +2144,9 @@ void Executor::check_experts() const {
 }
 
 void Executor::prompt_phase(bool active) {
+    const bool hold = active && options().sequences == 1 && impl_->ranges.empty();
+    impl_->prompt_active = hold;
+    if (!hold) { impl_->release_held_span(); }
     if (impl_->delivery && options().sequences == 1)
         impl_->delivery->prompt_phase(active);
 }
@@ -1988,9 +2263,12 @@ double Executor::vision_seconds(std::uint32_t slot) const {
 }
 
 void Executor::reset(std::uint32_t slot) {
+    impl_->release_held_span();
     auto& s    = impl_->sequences.at(slot);
     impl_->release(s);
-    s.position = 0;
+    s.position    = 0;
+    s.proposed    = 0;
+    s.image_floor = 0;
     s.items.clear();
     s.payloads.clear();
     s.next_image = 0;
@@ -2060,6 +2338,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
 }
 
 void Executor::decode(Indices slots, Tokens input) {
+    impl_->release_held_span();
     impl_->together(slots, input, std::vector<std::uint32_t>(slots.size(), 1), false);
 }
 
@@ -2072,6 +2351,7 @@ Tensor Executor::logits(std::uint32_t rows) const {
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
+    impl_->release_held_span();
     for (std::size_t i = 0; i < slots.size(); ++i) {
         impl_->propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
                        confidence.data() + i * steps);
@@ -2080,6 +2360,7 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     auto& p = *impl_;
+    p.release_held_span();
     std::size_t rows = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s = p.sequences.at(slots[i]);
@@ -2095,6 +2376,7 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
 
 void Executor::commit(Indices slots, Indices kept) {
     auto& p = *impl_;
+    p.release_held_span();
     for (std::size_t i = 0; i < slots.size(); ++i) {
         auto& s                  = p.sequences.at(slots[i]);
         const auto width         = s.proposed;
@@ -2112,6 +2394,7 @@ void Executor::commit(Indices slots, Indices kept) {
         if (kept[i] < width) {
             if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
             s.position = end;
+        s.image_floor = std::min(s.image_floor, s.position);
             p.copy(p.verification_trail, s.recurrence, s.recurrence.bytes,
                    s.trail_offset + (kept[i] - 1) * s.recurrence.bytes);
         }
@@ -2139,8 +2422,9 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
     auto& s = p.sequences.at(slot);
     if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
     p.copy(s.held, s.recurrence);
-    s.position = *s.held_at;
-    s.proposed = 0;
+    s.position    = *s.held_at;
+    s.proposed    = 0;
+    s.image_floor = std::min(s.image_floor, s.position);
     return true;
 }
 
@@ -2161,19 +2445,27 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
 }
 
 void Executor::restore(std::uint32_t slot, const Snapshot& at) {
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     impl_->copy(s.checkpoint, s.recurrence);
-    s.position = at.position;
+    s.position    = at.position;
+    s.image_floor = std::min(s.image_floor, s.position);
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
     return impl_->recurrent_bytes() + impl_->position_bytes() * at;
 }
 
+std::uint32_t Executor::take_image_floor(std::uint32_t slot) {
+    auto& s = impl_->sequences.at(slot);
+    return std::exchange(s.image_floor, s.position);
+}
+
 Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
                               std::span<std::byte* const> pages, std::size_t page_bytes,
                               std::size_t first) {
     if (first) { throw std::logic_error("A Mistral 5 image starts at its recurrent state"); }
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     auto n  = at ? at->position : s.position;
     impl_->image(s, n, at != nullptr, pages, page_bytes, false);
@@ -2182,10 +2474,12 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
                           std::size_t page_bytes) {
+    impl_->release_held_span();
     auto& s = impl_->sequences.at(slot);
     impl_->back(s, at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
-    s.position = at.position;
+    s.position    = at.position;
+    s.image_floor = at.position;
     s.held_at.reset();
     s.hold_wanted.reset();
 }

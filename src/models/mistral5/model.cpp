@@ -5,6 +5,7 @@
 #include "core/weight_view.h"
 #include "models/expert_pinning.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/pal2_experts.h"
 #include "models/mistral5/rans_experts.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
@@ -207,7 +208,11 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             int dense_bits, bool head_q6, bool mtp, bool draft_head, bool vision,
                             bool host_embedding, std::uint32_t lookup_tokens,
                             bool expert_rans, const std::filesystem::path& rans_cache,
-                            DeviceContext& device, const StartupObserver* observer) {
+                            DeviceContext& device, const StartupObserver* observer,
+                            bool expert_pal2,
+                            const std::filesystem::path& nmr2_cache,
+                            bool expert_pal1,
+                            bool expert_fxs) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -542,8 +547,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         // DRAM-less system drive.
         constexpr std::uint64_t kHostHeadroom = 512ULL << 20;
         *host_bytes = *host_bytes > kHostHeadroom ? *host_bytes - kHostHeadroom : 0;
-        std::fprintf(stderr, "Mistral 5: %shost budget %llu MiB (512 MiB headroom held)\n",
-                     expert_rans ? "NMR1 " : "",
+        std::fprintf(stderr, "Mistral 5: %s%shost budget %llu MiB (512 MiB headroom held)\n",
+                     expert_fxs ? "FXS " : "",
+                     expert_pal1 ? "PAL1 " : (expert_pal2 ? "PAL2 " : (expert_rans ? "NMR1 " : "")),
                      static_cast<unsigned long long>(*host_bytes >> 20));
     }
     if (placement == ExpertResidency::Host) {
@@ -553,6 +559,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         // finds no slot is read from the files at every miss, so this stays under the cache the
         // executor logs; a lower figure only duplicates experts in host memory.
         std::optional<std::uint64_t> assumed = expert_cache_bytes;
+        std::uint64_t fxs_persistent_bytes = expert_cache_bytes.value_or(0);
         if (!assumed) {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -591,11 +598,46 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0) +
                                         std::uint64_t(lookup_tokens) * recurrent_bytes;
             assumed = free > planned + after ? free - planned - after : 0;
+            const std::uint64_t fixed_startup = kFixed + (256ULL << 20);
+            fxs_persistent_bytes = free > planned + fixed_startup ? free - planned - fixed_startup : 0;
             std::fprintf(stderr,
                          "Mistral 5: pinning assumes a %.0f MiB expert cache (%.0f MiB free, "
                          "%.0f MiB of device weights planned)\n",
                          double(*assumed) / 1048576, double(free) / 1048576,
                          double(planned) / 1048576);
+        }
+        if (expert_fxs && host_bytes && !stored.pieces().empty() && !stored.pieces().front().empty()) {
+            // Under FXS exclusive residency, skip the top persistent-VRAM experts so they prime
+            // into persistent VRAM (surviving wide prefills), pin the middle experts into Host RAM
+            // (zero overlap), and let the coldest remaining experts prime into lent bank VRAM slots.
+            std::uint64_t raw_expert_bytes = 0;
+            for (const auto& piece : stored.pieces().front().front()) {
+                raw_expert_bytes += piece.bytes;
+            }
+            const bool fxs_pal1 = expert_pal1 || !expert_pal2;
+            const std::uint64_t total_experts =
+                std::uint64_t(stored.pieces().size()) * stored.pieces().front().size();
+            const std::uint64_t vram_slot_est = fxs_pal1 ? 3276800ULL : raw_expert_bytes;
+            const std::uint64_t est_vram_gross =
+                vram_slot_est ? (fxs_persistent_bytes / vram_slot_est) : 0;
+            const std::uint64_t est_vram = est_vram_gross > 10 ? est_vram_gross - 10 : 0;
+            const std::uint64_t est_host_slot =
+                fxs_pal1 ? 3225000ULL : (expert_pal2 ? 3255000ULL : raw_expert_bytes);
+            const std::uint64_t gross_slots = est_host_slot ? (*host_bytes / est_host_slot) : 0;
+            const std::uint64_t est_host = gross_slots > 48 ? gross_slots - 48 : 0;
+            const std::uint64_t max_skip =
+                total_experts > est_host ? total_experts - est_host : 0;
+            const std::uint64_t skip_experts = std::min(est_vram, max_skip);
+            assumed = skip_experts * raw_expert_bytes;
+            std::fprintf(stderr,
+                         "Mistral 5: FXS exclusive pinning skips top %llu experts for persistent VRAM, "
+                         "pins next ~%llu in host RAM, leaves ~%llu coldest for lent VRAM\n",
+                         static_cast<unsigned long long>(skip_experts),
+                         static_cast<unsigned long long>(est_host),
+                         static_cast<unsigned long long>(
+                             total_experts > skip_experts + est_host
+                                 ? total_experts - skip_experts - est_host
+                                 : 0));
         }
         pinning_assumed = assumed;
         // The most routed experts first across every layer, not the artifact's first banks whole.
@@ -630,9 +672,23 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
+    out.expert_pal1 = expert_pal1;
+    if ((expert_pal1 || expert_pal2 || expert_fxs) && placement == ExpertResidency::Host &&
+        !out.banks.empty()) {
+        if (expert_fxs) { out.fxs_host = std::make_unique<FxsHostPool>(); }
+        pal2_compact_experts(reader, out.backing, out.banks, out.files, routing_profile,
+                             pinning_assumed, expert_pal1 || (expert_fxs && !expert_pal2),
+                             out.fxs_host.get());
+        if (expert_fxs && !expert_pal2) { out.expert_pal1 = true; }
+    }
     if (expert_rans && placement == ExpertResidency::Host && !out.banks.empty()) {
         rans_compress_experts(reader, out.backing, out.banks, out.files, routing_profile,
                               rans_cache, pinning_assumed);
+    }
+    if (!nmr2_cache.empty() && !expert_rans && placement == ExpertResidency::Host &&
+        !out.banks.empty()) {
+        nmr2_attach_cold_sidecar(reader, out.banks, out.files, routing_profile,
+                                 nmr2_cache, pinning_assumed);
     }
 #if defined(__linux__)
     ::malloc_trim(0);

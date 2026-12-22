@@ -44,11 +44,19 @@ inline constexpr const char* kHybridExpertHelp =
     "                                which N replaces)\n"
     "  --route-trace PATH           Mistral 5: record routes and GPU activity to a new file\n"
     "  --expert-direct-io           Mistral 5: Linux direct I/O for cold expert misses\n"
+    "  --expert-pal1                Mistral 5 host experts: compact them in-place as\n"
+    "                                PAL1-2level (lossless two-level binary scale bitmap +\n"
+    "                                512-block prefix table, raw E2M1 nibbles, inline decode)\n"
+    "  --expert-pal2                Mistral 5 host experts: compact them in-place as\n"
+    "                                PAL2-bitmap (lossless 2-bit scale palette, raw E2M1\n"
+    "                                nibbles, inline CPU/GPU decode, zero staging)\n"
     "  --expert-rans                Mistral 5 host experts: pin them NMR1-compressed\n"
     "                                (lossless MXFP4 rANS, GPU-decoded) in the same host\n"
     "                                budget, so more experts stay off the NVMe\n"
     "  --expert-rans-cache DIR      directory for the per-artifact compressed sidecar\n"
     "                                built on first use (needs --expert-rans)\n"
+    "  --expert-nmr2-cache DIR      Mistral 5 cold-tail NMR2 (S=192) sidecar directory\n"
+    "                                for SSD-only cold misses only (never hot RAM/VRAM)\n"
     "  --expert-direct auto|on|off   disk experts on Linux: the NVMe drive writes experts\n"
     "                                straight into device memory through the kernel modules\n"
     "                                in kernel/ninfer-direct (auto, the default: when they are\n"
@@ -74,7 +82,9 @@ inline constexpr const char* kHybridExpertHelp =
     "                                changes the CPU/GPU arithmetic partition\n"
     "  --expert-lock                 Mistral 5 Nano host experts: profile experts that the\n"
     "                                pinned block left to the device cache keep their slot,\n"
-    "                                so a miss never reads them back from the files\n";
+    "                                so a miss never reads them back from the files\n"
+    "  --expert-fxs                  Mistral 5 Nano host experts: zero-lock full-duplex\n"
+    "                                exclusive VRAM<->host swap with SLRU residency\n";
 
 template<class Value>
 bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& out, Value&& value) {
@@ -158,12 +168,20 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
     } else if (option == "--route-trace") {
         out.route_trace = std::string(value());
         if (out.route_trace.empty()) throw std::invalid_argument("--route-trace requires a path");
+    } else if (option == "--expert-pal1") {
+        out.expert_pal1 = true;
+    } else if (option == "--expert-pal2") {
+        out.expert_pal2 = true;
     } else if (option == "--expert-rans") {
         out.expert_rans = true;
     } else if (option == "--expert-rans-cache") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument("--expert-rans-cache takes a directory"); }
         out.rans_cache = path;
+    } else if (option == "--expert-nmr2-cache") {
+        const std::string path(value());
+        if (path.empty()) { throw std::invalid_argument("--expert-nmr2-cache takes a directory"); }
+        out.nmr2_cache = path;
     } else if (option == "--expert-direct-io") {
         out.expert_direct_io = true;
     } else if (option == "--expert-direct") {
@@ -180,6 +198,7 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
     } else if (switch_option(option, "expert-cache-adaptive",
                              [&](bool on) { out.adaptive_cache = on; })) {
     } else if (switch_option(option, "expert-lock", [&](bool on) { out.lock_cache = on; })) {
+    } else if (switch_option(option, "expert-fxs", [&](bool on) { out.expert_fxs = on; })) {
     } else if (option == "--expert-profile" || option == "--expert-profile-out") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument(std::string(option) + " takes a file path"); }

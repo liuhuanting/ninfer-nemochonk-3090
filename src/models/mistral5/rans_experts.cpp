@@ -516,4 +516,236 @@ void rans_compress_experts(const artifact::Reader& reader,
                  complete, filled, double(stored_total) / 1048576, ssd_only);
 }
 
+constexpr char kNmr2SidecarMagic[8] = {'N', 'M', 'R', '2', 'S', 'I', 'D', 'E'};
+
+void nmr2_attach_cold_sidecar(const artifact::Reader& reader,
+                              std::vector<ExpertBanks>& banks,
+                              std::vector<std::filesystem::path>& files,
+                              const std::filesystem::path& routing_profile,
+                              const std::filesystem::path& cache_dir,
+                              std::optional<std::uint64_t> assumed_cache) {
+    if (cache_dir.empty()) { return; }
+    const auto refs = collect(banks);
+    if (!refs || !mxfp4_rans_v2_codable(refs->raw_bytes)) {
+        std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar skipped (uncodable shape)\n");
+        return;
+    }
+    const std::uint32_t total     = std::uint32_t(refs->blobs.size());
+    const std::uint32_t raw_bytes = refs->raw_bytes;
+    std::error_code ec;
+    const auto dir = cache_dir / (artifact_key(reader.artifact_id(), reader.file_bytes()) + "-nmr2");
+    const auto sidecar = dir / "experts.nmr2";
+
+    const auto try_load = [&]() -> std::optional<std::vector<SidecarEntry>> {
+        Fd file(sidecar, O_RDONLY);
+        if (!file.ok()) { return std::nullopt; }
+        std::error_code fec;
+        const auto sz = std::filesystem::file_size(sidecar, fec);
+        if (fec || sz < sizeof(SidecarHeader)) { return std::nullopt; }
+        SidecarHeader hdr{};
+        try { pread_all(file.fd, &hdr, sizeof(hdr), 0); } catch (...) { return std::nullopt; }
+        const auto& id = reader.artifact_id();
+        if (std::memcmp(hdr.magic, kNmr2SidecarMagic, 8) != 0 || hdr.version != 1 ||
+            hdr.blobs != total || hdr.raw_bytes != raw_bytes ||
+            std::memcmp(hdr.artifact, id.data(), 16) != 0 ||
+            hdr.file_bytes != reader.file_bytes() || hdr.total != sz ||
+            hdr.payload < sizeof(SidecarHeader) + std::uint64_t(total) * sizeof(SidecarEntry) ||
+            (hdr.payload % 4096) != 0) {
+            std::fprintf(stderr, "Mistral 5: NMR2 sidecar %s SHA/header mismatch; raw fallback\n",
+                         sidecar.c_str());
+            return std::nullopt;
+        }
+        std::vector<SidecarEntry> entries(total);
+        try {
+            pread_all(file.fd, entries.data(), entries.size() * sizeof(SidecarEntry), sizeof(hdr));
+        } catch (...) { return std::nullopt; }
+        for (const auto& e : entries) {
+            if (e.raw_flag) {
+                if (e.offset != 0 || e.stored != 0) { return std::nullopt; }
+                continue;
+            }
+            if (e.offset < hdr.payload || (e.offset % 256) != 0 ||
+                e.stored == 0 || e.stored >= raw_bytes || e.offset + e.stored > hdr.total) {
+                return std::nullopt;
+            }
+        }
+        return entries;
+    };
+
+    // Compute the exact cold-tail mask: exclude pinned RAM experts and VRAM-locked hot experts.
+    std::vector<bool> encode_mask(total, false);
+    std::vector<bool> vram_hot(banks.size() * refs->experts, false);
+    if (assumed_cache && *assumed_cache > 0) {
+        std::vector<std::size_t> widths(banks.size(), refs->experts);
+        if (const auto profile = expert_profile(routing_profile, reader.artifact_id(),
+                                                "mistral5", widths,
+                                                reader.directory().expert_counts)) {
+            auto order = pinning_order(*profile, 0);
+            std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+                const auto x = (*profile)[a.first][a.second], y = (*profile)[b.first][b.second];
+                return x == y ? a < b : x > y;
+            });
+            const std::size_t skip = std::min(std::size_t(*assumed_cache / (2ULL * raw_bytes)),
+                                              order.size());
+            for (std::size_t i = 0; i < skip; ++i) {
+                vram_hot[order[i].first * refs->experts + order[i].second] = true;
+            }
+        }
+    }
+    std::size_t target_cold = 0;
+    for (std::uint32_t bank = 0; bank < banks.size(); ++bank) {
+        for (std::uint32_t e = 0; e < refs->experts; ++e) {
+            const bool hot = vram_hot[bank * refs->experts + e];
+            for (std::uint32_t b = 0; b < 2; ++b) {
+                const std::uint32_t idx = (bank * std::uint32_t(refs->experts) + e) * 2 + b;
+                const ExpertBlob& blob = banks[bank].delivery.experts[e][b];
+                if (!blob.pinned && !blob.stored_bytes && !hot) {
+                    encode_mask[idx] = true;
+                    ++target_cold;
+                }
+            }
+        }
+    }
+
+    std::optional<std::vector<SidecarEntry>> entries = try_load();
+    if (entries) {
+        std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar %s loaded\n", sidecar.c_str());
+    } else {
+        std::filesystem::create_directories(dir, ec);
+        if (ec || std::filesystem::space(dir, ec).available < kSidecarMinFree) {
+            std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar skipped (under 60 GiB free)\n");
+            return;
+        }
+        std::vector<int> fds;
+        for (const auto& file : files) { fds.push_back(::open(file.c_str(), O_RDONLY | O_CLOEXEC)); }
+        const auto close_fds = [&] { for (int fd : fds) if (fd >= 0) ::close(fd); };
+        try {
+            const std::uint64_t payload =
+                (sizeof(SidecarHeader) + std::uint64_t(total) * sizeof(SidecarEntry) + 4095) / 4096 * 4096;
+            const auto tmp = sidecar.string() + ".tmp";
+            Fd out(tmp, O_WRONLY | O_CREAT | O_TRUNC);
+            if (!out.ok()) { throw std::runtime_error("NMR2: cannot create sidecar"); }
+            std::vector<std::uint32_t> todo;
+            todo.reserve(target_cold);
+            for (std::uint32_t i = 0; i < total; ++i) {
+                if (encode_mask[i]) { todo.push_back(i); }
+            }
+            std::atomic<std::size_t> next{0};
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::map<std::size_t, std::vector<std::uint8_t>> ready;
+            std::exception_ptr failure;
+            const unsigned workers_n = std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
+            std::vector<std::thread> workers;
+            for (unsigned w = 0; w < workers_n; ++w) {
+                workers.emplace_back([&] {
+                    std::vector<std::uint8_t> raw(raw_bytes), wire(raw_bytes), check(raw_bytes);
+                    try {
+                        for (;;) {
+                            const std::size_t pos = next.fetch_add(1);
+                            if (pos >= todo.size()) { return; }
+                            const ExpertBlob& blob = *refs->blobs[todo[pos]];
+                            read_raw(blob, fds, raw.data());
+                            const std::uint32_t stored =
+                                mxfp4_rans_v2_encode(raw.data(), raw_bytes, wire.data());
+                            if (!mxfp4_rans_v2_decode(wire.data(), stored, check.data(), raw_bytes) ||
+                                std::memcmp(check.data(), raw.data(), raw_bytes) != 0) {
+                                throw std::runtime_error("NMR2: round-trip verification failed");
+                            }
+                            std::vector<std::uint8_t> bytes;
+                            if (stored < raw_bytes) {
+                                bytes.assign(wire.begin(), wire.begin() + stored);
+                            }
+                            std::unique_lock lock(mutex);
+                            cv.wait(lock, [&] { return ready.size() < kReadyCap || failure; });
+                            if (failure) { return; }
+                            ready.emplace(pos, std::move(bytes));
+                            lock.unlock();
+                            cv.notify_all();
+                        }
+                    } catch (...) {
+                        std::lock_guard lock(mutex);
+                        if (!failure) { failure = std::current_exception(); }
+                        cv.notify_all();
+                    }
+                });
+            }
+            std::vector<SidecarEntry> built(total, SidecarEntry{0, 0, 1});
+            std::uint64_t offset = payload;
+            std::vector<std::uint8_t> zeros(256, 0);
+            for (std::size_t pos = 0; pos < todo.size(); ++pos) {
+                std::vector<std::uint8_t> bytes;
+                {
+                    std::unique_lock lock(mutex);
+                    cv.wait(lock, [&] { return failure || ready.contains(pos); });
+                    if (failure) { break; }
+                    bytes = std::move(ready.at(pos));
+                    ready.erase(pos);
+                }
+                cv.notify_all();
+                const std::uint32_t idx = todo[pos];
+                if (!bytes.empty()) {
+                    built[idx] = {offset, std::uint32_t(bytes.size()), 0};
+                    pwrite_all(out.fd, bytes.data(), bytes.size(), offset);
+                    offset += bytes.size();
+                    const std::uint64_t pad = CompressedArena::round(bytes.size()) - bytes.size();
+                    if (pad) { pwrite_all(out.fd, zeros.data(), std::size_t(pad), offset); }
+                    offset += pad;
+                }
+                if ((pos + 1) % 512 == 0 || pos + 1 == todo.size()) {
+                    std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar %zu/%zu blobs\n",
+                                 pos + 1, todo.size());
+                }
+            }
+            for (auto& w : workers) { w.join(); }
+            if (failure) {
+                std::filesystem::remove(tmp);
+                std::rethrow_exception(failure);
+            }
+            SidecarHeader hdr{};
+            std::memcpy(hdr.magic, kNmr2SidecarMagic, 8);
+            hdr.version    = 1;
+            hdr.blobs      = total;
+            hdr.raw_bytes  = raw_bytes;
+            std::memcpy(hdr.artifact, reader.artifact_id().data(), 16);
+            hdr.file_bytes = reader.file_bytes();
+            hdr.payload    = payload;
+            hdr.total      = offset;
+            pwrite_all(out.fd, &hdr, sizeof(hdr), 0);
+            pwrite_all(out.fd, built.data(), built.size() * sizeof(SidecarEntry), sizeof(hdr));
+            if (::fsync(out.fd) != 0) { throw std::runtime_error("NMR2: sidecar fsync failed"); }
+            out.close();
+            std::filesystem::rename(tmp, sidecar);
+            entries = std::move(built);
+            std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar %s built (%llu bytes, %.2f GiB)\n",
+                         sidecar.c_str(), static_cast<unsigned long long>(offset),
+                         double(offset) / double(1ULL << 30));
+        } catch (const std::exception& err) {
+            std::fprintf(stderr, "Mistral 5: NMR2 cold sidecar not built (%s); raw fallback\n",
+                         err.what());
+            entries.reset();
+        }
+        close_fds();
+    }
+    if (!entries) { return; }
+    const std::size_t sidecar_file = files.size();
+    files.push_back(sidecar);
+    std::size_t attached = 0;
+    std::uint64_t stored_sum = 0;
+    for (std::uint32_t i = 0; i < total; ++i) {
+        ExpertBlob& blob = *refs->blobs[i];
+        if (blob.pinned || blob.stored_bytes || (*entries)[i].raw_flag) { continue; }
+        blob.extents      = {{sidecar_file, (*entries)[i].offset, (*entries)[i].stored}};
+        blob.stored_bytes = (*entries)[i].stored;
+        blob.rans_version = 2;
+        stored_sum += (*entries)[i].stored;
+        ++attached;
+    }
+    const double ratio = attached ? double(stored_sum) / (double(attached) * raw_bytes) : 1.0;
+    std::fprintf(stderr,
+                 "Mistral 5: NMR2 sidecar-only attached %zu cold SSD-only blobs "
+                 "(%.2f GiB, R=%.6f, hot RAM/VRAM untouched)\n",
+                 attached, double(stored_sum) / double(1ULL << 30), ratio);
+}
+
 } // namespace ninfer::models::mistral5

@@ -25,6 +25,9 @@ inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache
 // Calls of this many pairs or more group them by expert, of this many tokens or more run the
 // recurrent mixer in spans.
 inline constexpr int grouped_pairs = 160, span_tokens = 96;
+// The pairs a fused narrow call's flags cover (every narrow call has fewer): a caller that fuses
+// keeps 2 * fused_max_pairs ints, zero between launches -- `arrived` then `done` (experts.cu).
+inline constexpr int fused_max_pairs = grouped_pairs;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -72,18 +75,20 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream);
+         cudaStream_t stream, int* fused_counters = nullptr);
 std::size_t expert_workspace_bytes(int n);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse = false);
+                    bool sparse = false, const std::uint32_t* pal2_mask = nullptr,
+                    int* fused_counters = nullptr);
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr,
+                     int* fused_counters = nullptr);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  cudaStream_t stream);
@@ -91,12 +96,15 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 // that there are any (ExpertDelivery::Call).
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
                int n, cudaStream_t stream);
-// The weighted and normalized latent sum of each token's products.
+// The weighted and normalized latent sum of each token's products. With `cpu_flag`, a pair that
+// neither `cached` nor `missing` names takes its row from `cpu_products` in the kernel (the
+// take_rows predicate), so no separate copy into `products` is needed first.
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream);
+             cudaStream_t stream, const B* cpu_products = nullptr, const int* cached = nullptr,
+             const int* missing = nullptr, const int* cpu_flag = nullptr);
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const std::uint32_t* pal2_mask = nullptr);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
@@ -164,9 +172,10 @@ void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream
 // (projection.cu); out[n][rows], BF16 or FP32.
 struct Projection {
     Matrix weights{};
-    void* out = nullptr;
-    int rows  = 0;
-    bool fp32 = false;
+    void* out  = nullptr;
+    int rows   = 0;
+    bool fp32  = false;
+    bool relu2 = false; // BF16 out only: store relu2() of the rounded product (activate() fused in)
 };
 
 inline constexpr int projection_parts = 6, projection_tokens = 8;

@@ -1,4 +1,5 @@
 target_sources(ninfer_model_loading PRIVATE "${CMAKE_CURRENT_LIST_DIR}/model.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/pal2_experts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/rans_experts.cpp")
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"
