@@ -28,8 +28,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -323,6 +325,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint64_t> total; // the narrow calls' routes of each expert
         bool cpu = false;                 // the family computes its experts on the CPU
         std::vector<std::uint32_t> last_prompt;
+        std::vector<std::uint64_t> prompt_hits;
         std::vector<std::uint64_t> previous;
         std::vector<double> recent;
         // Where each expert's entries point besides a cache slot: the lent slot holding it, and
@@ -613,6 +616,55 @@ struct ExpertDelivery::Impl {
     std::vector<std::uint8_t> fxs_raw_buf[2];
     std::vector<std::uint8_t> fxs_wire_buf[2];
 
+    // FXS overlapped background rehydration pipeline: reads SSD-displaced experts (evicted by
+    // wide-span shrink_cache or lent-bank reclaim_bank) hottest-first on a dedicated FileReadPool
+    // + PAL1 encoder into a pinned ring buffer, issues async H2D on `rounds` during narrow `post()`,
+    // and publishes table entries non-blockingly via `cudaEventQuery` in `serve()`.
+    static constexpr std::size_t kFxsRehydRing        = 16;
+    static constexpr std::size_t kFxsRehydMaxInflight = 2;
+    struct FxsRehydJob {
+        std::size_t li = 0;
+        std::int32_t e = -1;
+        std::uint32_t nb = 0;
+        std::uint64_t raw_bytes[2]{};
+        std::vector<ExpertExtent> extents[2];
+    };
+    struct FxsRehydReady {
+        std::uint64_t gen        = 0;
+        std::size_t ring_idx     = 0;
+        std::size_t li           = 0;
+        std::int32_t e           = -1;
+        std::uint32_t nb         = 0;
+        bool packed_pal1         = false;
+        std::uint64_t buf_off[2]{};
+        std::uint64_t len[2]{};
+        std::uint64_t pal[2]{};
+        std::uint64_t total_copy = 0;
+        std::uint64_t read_bytes = 0;
+    };
+    struct FxsRehydInflight {
+        FxsRehydReady item;
+        bool dst_is_lent     = false;
+        std::int32_t dst_idx = -1;
+        cudaEvent_t landed   = nullptr;
+    };
+    std::unique_ptr<FileReadPool> fxs_rehyd_files;
+    std::unique_ptr<PinnedHostBuffer> fxs_rehyd_ring;
+    std::uint64_t fxs_rehyd_stride = 0;
+    std::vector<std::uint64_t> fxs_rehyd_max_raw;
+    std::mutex fxs_rehyd_mu;
+    std::condition_variable fxs_rehyd_cv;
+    std::deque<FxsRehydJob> fxs_rehyd_jobs;
+    std::deque<FxsRehydReady> fxs_rehyd_ready;
+    std::vector<std::size_t> fxs_rehyd_free_ring;
+    std::uint64_t fxs_rehyd_gen = 0;
+    bool fxs_rehyd_working      = false;
+    bool fxs_rehyd_stop         = false;
+    std::exception_ptr fxs_rehyd_err;
+    std::thread fxs_rehyd_thread;
+    std::vector<FxsRehydInflight> fxs_rehyd_inflight;
+    std::vector<std::size_t> fxs_call_rings;
+
     // Adopts the load layout of the pinned NMR1 blobs as one arena a pinned region, so
     // idle exchanges can allocate and free their runs exactly.
     void build_host_arenas() {
@@ -836,6 +888,7 @@ struct ExpertDelivery::Impl {
                                         checked_add(checked_mul(count, layer.stride.back()), tail[b]));
             }
             layer.slot_of.assign(count, -1);
+            layer.prompt_hits.assign(count, 0);
             if (options.tier.cost_aware) {
                 layer.recent.resize(count);
                 layer.previous.resize(count);
@@ -910,6 +963,7 @@ struct ExpertDelivery::Impl {
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
             files = std::make_unique<FileReadPool>(all);
+            if (options.fxs) { fxs_rehyd_files = std::make_unique<FileReadPool>(all); }
             // Direct reads fill halves of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
             const std::uint64_t direct_half =
@@ -1214,9 +1268,31 @@ struct ExpertDelivery::Impl {
                             mxfp4_pal1_max_bytes(std::uint32_t(largest[b]))));
                     }
                 }
+                if (fxs_rehyd_files && !largest.empty() && largest.size() <= 2) {
+                    fxs_rehyd_max_raw = largest;
+                    std::uint64_t stride = 0;
+                    for (const auto lb : largest) { stride += aligned(lb) + 512; }
+                    fxs_rehyd_stride = aligned(std::max<std::uint64_t>(stride, 4096));
+                    fxs_rehyd_ring =
+                        std::make_unique<PinnedHostBuffer>(kFxsRehydRing * fxs_rehyd_stride);
+                    allocation.pinned_bytes += fxs_rehyd_ring->size();
+                    fxs_rehyd_free_ring.reserve(kFxsRehydRing);
+                    for (std::size_t i = 0; i < kFxsRehydRing; ++i) {
+                        fxs_rehyd_free_ring.push_back(kFxsRehydRing - 1 - i);
+                    }
+                    fxs_rehyd_thread = std::thread([this] { fxs_rehyd_loop(); });
+                }
             }
             service = std::thread([this] { run(); });
         } catch (...) {
+            if (fxs_rehyd_thread.joinable()) {
+                {
+                    std::lock_guard rlock(fxs_rehyd_mu);
+                    fxs_rehyd_stop = true;
+                }
+                fxs_rehyd_cv.notify_all();
+                fxs_rehyd_thread.join();
+            }
             for (auto event : copied) { if (event) { cudaEventDestroy(event); } }
             for (auto event : ahead.landed) { if (event) { cudaEventDestroy(event); } }
             for (auto event : fxs_staged) { if (event) { cudaEventDestroy(event); } }
@@ -1237,9 +1313,24 @@ struct ExpertDelivery::Impl {
         ninfer::wait_for_stream(rank.stream);
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
+        if (fxs_rehyd_thread.joinable()) {
+            {
+                std::lock_guard rlock(fxs_rehyd_mu);
+                fxs_rehyd_stop = true;
+            }
+            fxs_rehyd_cv.notify_all();
+            fxs_rehyd_thread.join();
+        }
         for (auto stream : {copies, rounds, ahead_copies, fxs_d2h}) {
             if (stream) { ninfer::wait_for_stream(stream); }
         }
+        for (const auto& inf : fxs_rehyd_inflight) {
+            if (inf.landed && std::find(spare_events.begin(), spare_events.end(), inf.landed) ==
+                                  spare_events.end()) {
+                spare_events.push_back(inf.landed);
+            }
+        }
+        fxs_rehyd_inflight.clear();
         for (auto event : copied) { cudaEventDestroy(event); }
         for (auto event : fxs_staged) { if (event) { cudaEventDestroy(event); } }
         for (auto* stage : {&rans_call, &rans_round, &rans_ahead}) {
@@ -1879,6 +1970,542 @@ struct ExpertDelivery::Impl {
         std::memcpy(out.ptr + out.off1, srcs[1], std::size_t(out.len[1]));
         out.ok = true;
         return out;
+    }
+
+    [[nodiscard]] std::byte* fxs_rehyd_slot_ptr(std::size_t ring_idx) const noexcept {
+        return static_cast<std::byte*>(fxs_rehyd_ring->data()) +
+               std::uint64_t(ring_idx) * fxs_rehyd_stride;
+    }
+
+    void fxs_recycle_ring(std::size_t ring_idx) {
+        {
+            std::lock_guard rlock(fxs_rehyd_mu);
+            fxs_rehyd_free_ring.push_back(ring_idx);
+        }
+        fxs_rehyd_cv.notify_one();
+    }
+
+    void fxs_check_rehyd_error() {
+        std::exception_ptr err;
+        {
+            std::lock_guard rlock(fxs_rehyd_mu);
+            err = fxs_rehyd_err;
+            fxs_rehyd_err = nullptr;
+        }
+        if (err) { std::rethrow_exception(err); }
+    }
+
+    // Background producer loop: reads batches of SSD-displaced experts via dedicated
+    // `fxs_rehyd_files` and PAL1-encodes them directly into `fxs_rehyd_ring` pinned slots.
+    // Touches no CUDA streams and no mutable `Impl` delivery tables.
+    void fxs_rehyd_loop() {
+        constexpr std::size_t kWorkerBatch = 4;
+        const std::size_t nb_max = fxs_rehyd_max_raw.size();
+        const std::size_t max_raw0 = nb_max > 0 ? std::size_t(fxs_rehyd_max_raw[0]) : 0;
+        const std::size_t max_raw1 = nb_max > 1 ? std::size_t(fxs_rehyd_max_raw[1]) : 0;
+        const std::size_t raw_stride = max_raw0 + max_raw1;
+        const std::size_t max_wire0 =
+            max_raw0 ? std::max<std::size_t>(max_raw0, mxfp4_pal1_max_bytes(std::uint32_t(max_raw0))) : 0;
+        const std::size_t max_wire1 =
+            max_raw1 ? std::max<std::size_t>(max_raw1, mxfp4_pal1_max_bytes(std::uint32_t(max_raw1))) : 0;
+        const std::size_t wire_stride = max_wire0 + max_wire1;
+        std::vector<std::uint8_t> raw_pool(kWorkerBatch * std::max<std::size_t>(1, raw_stride));
+        std::vector<std::uint8_t> wire_pool(
+            options.fxs_pal1_vram ? kWorkerBatch * std::max<std::size_t>(1, wire_stride) : 1);
+        auto raw_at = [&](std::size_t i, std::size_t b) {
+            return raw_pool.data() + i * raw_stride + (b ? max_raw0 : 0);
+        };
+        auto wire_at = [&](std::size_t i, std::size_t b) {
+            return wire_pool.data() + i * wire_stride + (b ? max_wire0 : 0);
+        };
+
+        std::vector<FxsRehydJob> batch;
+        std::vector<std::size_t> rings;
+        batch.reserve(kWorkerBatch);
+        rings.reserve(kWorkerBatch);
+
+        for (;;) {
+            batch.clear();
+            rings.clear();
+            std::uint64_t gen = 0;
+            {
+                std::unique_lock rlock(fxs_rehyd_mu);
+                fxs_rehyd_cv.wait(rlock, [&] {
+                    return fxs_rehyd_stop ||
+                           (!fxs_rehyd_jobs.empty() && !fxs_rehyd_free_ring.empty());
+                });
+                if (fxs_rehyd_stop) { return; }
+                gen = fxs_rehyd_gen;
+                const std::size_t cnt = std::min({kWorkerBatch, fxs_rehyd_jobs.size(),
+                                                  fxs_rehyd_free_ring.size()});
+                for (std::size_t i = 0; i < cnt; ++i) {
+                    batch.push_back(std::move(fxs_rehyd_jobs.front()));
+                    fxs_rehyd_jobs.pop_front();
+                    rings.push_back(fxs_rehyd_free_ring.back());
+                    fxs_rehyd_free_ring.pop_back();
+                }
+                fxs_rehyd_working = true;
+            }
+
+            try {
+                const std::size_t cnt = batch.size();
+                std::vector<FileRead> reads;
+                reads.reserve(cnt * 4);
+                std::vector<std::uint64_t> item_read_bytes(cnt, 0);
+                for (std::size_t i = 0; i < cnt; ++i) {
+                    for (std::uint32_t b = 0; b < batch[i].nb && b < 2; ++b) {
+                        std::uint64_t at = 0;
+                        for (const auto& ex : batch[i].extents[b]) {
+                            reads.push_back({ex.file, ex.offset,
+                                             {raw_at(i, b) + at, std::size_t(ex.bytes)}});
+                            at += ex.bytes;
+                            item_read_bytes[i] += ex.bytes;
+                        }
+                    }
+                }
+                if (!reads.empty()) { fxs_rehyd_files->read(reads); }
+
+                std::vector<FxsRehydReady> produced(cnt);
+                const std::size_t workers = std::min<std::size_t>(3, cnt);
+                auto encode_slice = [&](std::size_t tid) {
+                    for (std::size_t i = tid; i < cnt; i += workers) {
+                        const auto& job = batch[i];
+                        auto& out       = produced[i];
+                        out.gen         = gen;
+                        out.ring_idx    = rings[i];
+                        out.li          = job.li;
+                        out.e           = job.e;
+                        out.nb          = job.nb;
+                        out.read_bytes  = item_read_bytes[i];
+                        auto* dst_ring  = fxs_rehyd_slot_ptr(rings[i]);
+                        if (options.fxs_pal1_vram && job.nb == 2) {
+                            const std::uint8_t* srcs[2]{};
+                            for (std::size_t b = 0; b < 2; ++b) {
+                                const auto rb = std::uint32_t(job.raw_bytes[b]);
+                                bool keep_raw = !mxfp4_pal2_codable(rb);
+                                std::uint32_t enc = 0;
+                                if (!keep_raw) {
+                                    enc = mxfp4_pal1_encode(raw_at(i, b), rb, wire_at(i, b));
+                                    const auto hdr =
+                                        enc ? mxfp4_pal1_header_fast(wire_at(i, b), enc, rb)
+                                            : std::optional<Mxfp4Pal1Header>{};
+                                    if (!hdr || (hdr->flags & kMxfp4Pal1FlagRaw) != 0 || enc >= rb) {
+                                        keep_raw = true;
+                                    }
+                                }
+                                out.len[b] = keep_raw ? rb : enc;
+                                out.pal[b] = keep_raw ? 0 : enc;
+                                srcs[b]    = keep_raw ? raw_at(i, b) : wire_at(i, b);
+                            }
+                            out.packed_pal1 = true;
+                            out.buf_off[0]  = 0;
+                            out.buf_off[1]  = aligned(out.len[0]);
+                            out.total_copy  = out.buf_off[1] + out.len[1];
+                            std::memcpy(dst_ring, srcs[0], std::size_t(out.len[0]));
+                            std::memcpy(dst_ring + out.buf_off[1], srcs[1],
+                                        std::size_t(out.len[1]));
+                        } else {
+                            out.packed_pal1 = false;
+                            std::uint64_t cur = 0;
+                            for (std::uint32_t b = 0; b < job.nb && b < 2; ++b) {
+                                out.buf_off[b] = cur;
+                                out.len[b]     = job.raw_bytes[b];
+                                out.pal[b]     = 0;
+                                std::memcpy(dst_ring + cur, raw_at(i, b),
+                                            std::size_t(job.raw_bytes[b]));
+                                cur += aligned(job.raw_bytes[b]);
+                                out.total_copy += job.raw_bytes[b];
+                            }
+                        }
+                    }
+                };
+                if (workers > 1 && options.fxs_pal1_vram) {
+                    std::vector<std::jthread> ths;
+                    ths.reserve(workers - 1);
+                    for (std::size_t t = 1; t < workers; ++t) { ths.emplace_back(encode_slice, t); }
+                    encode_slice(0);
+                } else {
+                    encode_slice(0);
+                }
+
+                {
+                    std::lock_guard rlock(fxs_rehyd_mu);
+                    fxs_rehyd_working = false;
+                    if (fxs_rehyd_stop || gen != fxs_rehyd_gen) {
+                        for (const auto r : rings) { fxs_rehyd_free_ring.push_back(r); }
+                    } else {
+                        for (auto& item : produced) {
+                            fxs_rehyd_ready.push_back(std::move(item));
+                        }
+                    }
+                }
+                fxs_rehyd_cv.notify_all();
+            } catch (...) {
+                {
+                    std::lock_guard rlock(fxs_rehyd_mu);
+                    fxs_rehyd_working = false;
+                    if (!fxs_rehyd_err) { fxs_rehyd_err = std::current_exception(); }
+                    for (const auto r : rings) { fxs_rehyd_free_ring.push_back(r); }
+                }
+                fxs_rehyd_cv.notify_all();
+            }
+        }
+    }
+
+    [[nodiscard]] std::optional<FxsRehydReady> fxs_try_pop_ready(std::size_t li, std::int32_t e) {
+        std::lock_guard rlock(fxs_rehyd_mu);
+        for (auto it = fxs_rehyd_ready.begin(); it != fxs_rehyd_ready.end(); ++it) {
+            if (it->gen == fxs_rehyd_gen && it->li == li && it->e == e) {
+                FxsRehydReady out = *it;
+                fxs_rehyd_ready.erase(it);
+                return out;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool fxs_commit_rehydrated_item(const FxsRehydReady& it, bool dst_is_lent,
+                                    std::int32_t dst_idx, ExpertDeliveryStats& delta) {
+        if (layers[it.li].slot_of[std::size_t(it.e)] >= 0 ||
+            layers[it.li].lent_of[std::size_t(it.e)] >= 0 ||
+            fxs_expert_in_host(it.li, it.e)) {
+            fxs_push_free_vram(dst_is_lent, dst_idx);
+            return false;
+        }
+        auto& pool    = pool_of(it.li);
+        auto& dst_off = dst_is_lent ? lent_slots[std::size_t(dst_idx)].blob_offset
+                                    : slots[std::size_t(dst_idx)].blob_offset;
+        auto& dst_pal = dst_is_lent ? lent_slots[std::size_t(dst_idx)].pal_bytes
+                                    : slots[std::size_t(dst_idx)].pal_bytes;
+        auto& dst_len = dst_is_lent ? lent_slots[std::size_t(dst_idx)].stored_bytes
+                                    : slots[std::size_t(dst_idx)].stored_bytes;
+        auto& dst_wr  = dst_is_lent ? lent_slots[std::size_t(dst_idx)].written
+                                    : slots[std::size_t(dst_idx)].written;
+        if (it.packed_pal1 && it.nb == 2) {
+            dst_off[0] = 0;
+            dst_off[1] = it.buf_off[1];
+            dst_pal[0] = it.pal[0];
+            dst_pal[1] = it.pal[1];
+            dst_len[0] = it.len[0];
+            dst_len[1] = it.len[1];
+            dst_wr[0]  = it.len[0];
+            dst_wr[1]  = it.len[1];
+        } else {
+            dst_off = dst_is_lent ? slot_offset : pool.offset;
+            for (std::uint32_t b = 0; b < it.nb && b < dst_len.size(); ++b) {
+                dst_pal[b] = it.pal[b];
+                dst_len[b] = it.len[b];
+                dst_wr[b]  = it.len[b];
+            }
+        }
+        if (!dst_is_lent) {
+            occupy(dst_idx, it.li, it.e, false);
+            point_slot(it.li, it.e, dst_idx);
+            ++delta.admissions;
+            slru_push_seg(fxs_uid(false, dst_idx), 2);
+        } else {
+            point_lent(it.li, it.e, dst_idx);
+            ++delta.lent_admissions;
+            slru_push_seg(fxs_uid(true, dst_idx), 1);
+        }
+        slru_balance();
+        return true;
+    }
+
+    std::size_t fxs_land_rehydrated(bool wait_all, std::optional<std::size_t> active_li,
+                                    ExpertDeliveryStats& delta) {
+        if (fxs_rehyd_inflight.empty()) { return 0; }
+        std::size_t landed_cnt = 0;
+        for (auto it = fxs_rehyd_inflight.begin(); it != fxs_rehyd_inflight.end();) {
+            const bool demand_hit =
+                active_li && it->item.li == *active_li &&
+                call_routed[std::size_t(it->item.e)] != 0;
+            if (it->landed) {
+                if (wait_all || demand_hit) {
+                    CUDA_CHECK(ninfer::wait_for_event(it->landed));
+                } else {
+                    const cudaError_t st = cudaEventQuery(it->landed);
+                    if (st == cudaErrorNotReady) {
+                        ++it;
+                        continue;
+                    }
+                    CUDA_CHECK(st);
+                }
+                spare_events.push_back(it->landed);
+            }
+            if (fxs_commit_rehydrated_item(it->item, it->dst_is_lent, it->dst_idx, delta)) {
+                ++landed_cnt;
+            }
+            fxs_recycle_ring(it->item.ring_idx);
+            it = fxs_rehyd_inflight.erase(it);
+        }
+        if (landed_cnt > 0) { set_free(); }
+        return landed_cnt;
+    }
+
+    // Pops up to `max_issue` pre-encoded experts from `fxs_rehyd_ready` and queues async H2D copies
+    // on `stream` (`rounds` during `post()` overlap, or `copies` during `idle_rebalance()` drain)
+    // into already-free persistent or lent VRAM slots without touching active table pointers.
+    std::size_t fxs_issue_rehydrate(cudaStream_t stream, std::size_t max_issue,
+                                    std::size_t max_inflight, bool include_lent,
+                                    ExpertDeliveryStats& delta) {
+        if (!options.fxs || !fxs_rehyd_ring) { return 0; }
+        fxs_check_rehyd_error();
+        std::size_t issued = 0;
+        bool queue_restarted = false;
+        while (issued < max_issue && fxs_rehyd_inflight.size() < max_inflight) {
+            FxsRehydReady item;
+            {
+                std::lock_guard rlock(fxs_rehyd_mu);
+                if (fxs_rehyd_ready.empty()) { break; }
+                item = fxs_rehyd_ready.front();
+                fxs_rehyd_ready.pop_front();
+                if (item.gen != fxs_rehyd_gen) {
+                    fxs_rehyd_free_ring.push_back(item.ring_idx);
+                    fxs_rehyd_cv.notify_one();
+                    continue;
+                }
+            }
+            delta.read_bytes += item.read_bytes;
+            const bool already_inflight = std::any_of(
+                fxs_rehyd_inflight.begin(), fxs_rehyd_inflight.end(),
+                [&](const FxsRehydInflight& x) {
+                    return x.item.li == item.li && x.item.e == item.e;
+                });
+            if (already_inflight || layers[item.li].slot_of[std::size_t(item.e)] >= 0 ||
+                layers[item.li].lent_of[std::size_t(item.e)] >= 0 ||
+                fxs_expert_in_host(item.li, item.e)) {
+                fxs_recycle_ring(item.ring_idx);
+                continue;
+            }
+            auto& pool = pool_of(item.li);
+            const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+            bool dst_is_lent = false;
+            std::int32_t dst_idx = -1;
+            if (pool.free.size() > keep) {
+                dst_idx = pool.free.back();
+                pool.free.pop_back();
+            } else if (include_lent && !fxs_free_lent.empty()) {
+                dst_is_lent = true;
+                dst_idx = fxs_free_lent.back();
+                fxs_free_lent.pop_back();
+            } else {
+                fxs_recycle_ring(item.ring_idx);
+                continue;
+            }
+            const std::uint64_t slot_cap = dst_is_lent ? slot_bytes : pool.slot_bytes;
+            if (item.packed_pal1 && item.total_copy > slot_cap) {
+                fxs_push_free_vram(dst_is_lent, dst_idx);
+                fxs_recycle_ring(item.ring_idx);
+                continue;
+            }
+            if (!queue_restarted) {
+                if (auto* q = queue_of(stream)) { q->restart_if_idle(); }
+                queue_restarted = true;
+            }
+            auto* src_base      = fxs_rehyd_slot_ptr(item.ring_idx);
+            std::byte* dst_base = dst_is_lent ? lent_base(dst_idx) : slot_base(dst_idx);
+            if (item.packed_pal1 && item.nb == 2) {
+                transfer(stream, dst_base, src_base, std::size_t(item.total_copy),
+                         cudaMemcpyHostToDevice);
+            } else {
+                const auto& dst_off = dst_is_lent ? slot_offset : pool.offset;
+                for (std::uint32_t b = 0; b < item.nb && b < dst_off.size(); ++b) {
+                    transfer(stream, dst_base + dst_off[b], src_base + item.buf_off[b],
+                             std::size_t(item.len[b]), cudaMemcpyHostToDevice);
+                }
+            }
+            const cudaEvent_t done = take_event();
+            record(done, stream);
+            delta.copied_bytes += item.total_copy;
+            fxs_rehyd_inflight.push_back({item, dst_is_lent, dst_idx, done});
+            ++issued;
+        }
+        return issued;
+    }
+
+    void fxs_cancel_rehydrate(ExpertDeliveryStats& delta) {
+        if (!options.fxs) { return; }
+        {
+            std::lock_guard rlock(fxs_rehyd_mu);
+            ++fxs_rehyd_gen;
+            fxs_rehyd_jobs.clear();
+            while (!fxs_rehyd_ready.empty()) {
+                fxs_rehyd_free_ring.push_back(fxs_rehyd_ready.front().ring_idx);
+                fxs_rehyd_ready.pop_front();
+            }
+            fxs_rehyd_err = nullptr;
+        }
+        fxs_rehyd_cv.notify_all();
+        if (!fxs_rehyd_inflight.empty()) {
+            if (rounds) { finish(rounds); }
+            (void)fxs_land_rehydrated(/*wait_all=*/true, std::nullopt, delta);
+        }
+    }
+
+    // Builds a hottest-first background rehydration schedule covering all currently SSD-only
+    // experts up to the available persistent + lent VRAM slot budget. Non-blocking (< 0.3 ms).
+    // Caller holds `mutex`.
+    std::size_t fxs_start_async_rehydrate_locked(bool include_lent) {
+        if (!options.fxs || !fxs_rehyd_files || !fxs_rehyd_ring || released || all_resident) {
+            return 0;
+        }
+        {
+            std::lock_guard rlock(fxs_rehyd_mu);
+            if (!fxs_rehyd_jobs.empty() || fxs_rehyd_working || !fxs_rehyd_ready.empty()) {
+                return 0;
+            }
+        }
+        std::size_t avail_pers = 0;
+        for (const auto& pool : pools) {
+            const std::size_t keep = std::min<std::size_t>(fxs_reserve_target(), pool.count);
+            if (pool.free.size() > keep) { avail_pers += pool.free.size() - keep; }
+        }
+        const std::size_t avail_lent = include_lent ? fxs_free_lent.size() : 0;
+        const std::size_t budget = avail_pers + avail_lent;
+        if (budget == 0) { return 0; }
+
+        struct RankedTarget {
+            double score   = 0.0;
+            std::size_t li = 0;
+            std::int32_t e = -1;
+        };
+        std::vector<RankedTarget> ranked;
+        ranked.reserve(2560);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const auto& layer = layers[li];
+            for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
+                if (layer.slot_of[e] >= 0 || layer.lent_of[e] >= 0 ||
+                    fxs_expert_in_host(li, std::int32_t(e))) {
+                    continue;
+                }
+                const bool inflight = std::any_of(
+                    fxs_rehyd_inflight.begin(), fxs_rehyd_inflight.end(),
+                    [&](const FxsRehydInflight& x) {
+                        return x.item.li == li && x.item.e == std::int32_t(e);
+                    });
+                if (inflight) { continue; }
+                const auto& blobs = layer.source.experts[e];
+                if (blobs.empty() || blobs.size() > 2 ||
+                    std::any_of(blobs.begin(), blobs.end(),
+                                [](const ExpertBlob& b) { return b.extents.empty(); })) {
+                    continue;
+                }
+                const double score =
+                    double(layer.prompt_hits[e]) * 16.0 +
+                    double(layer.total[e]) * 64.0 +
+                    double(tier->count(li, std::int32_t(e))) * 1024.0;
+                ranked.push_back({score, li, std::int32_t(e)});
+            }
+        }
+        fxs_evicted_ssd.clear();
+        if (ranked.empty()) { return 0; }
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](const RankedTarget& a, const RankedTarget& b) {
+                             return a.score > b.score;
+                         });
+        if (ranked.size() > budget) { ranked.resize(budget); }
+
+        std::deque<FxsRehydJob> jobs;
+        for (const auto& t : ranked) {
+            const auto& blobs = layers[t.li].source.experts[std::size_t(t.e)];
+            FxsRehydJob job;
+            job.li = t.li;
+            job.e  = t.e;
+            job.nb = std::uint32_t(blobs.size());
+            for (std::size_t b = 0; b < blobs.size() && b < 2; ++b) {
+                job.raw_bytes[b] = blobs[b].bytes;
+                job.extents[b]   = blobs[b].extents;
+            }
+            jobs.push_back(std::move(job));
+        }
+        const std::size_t queued_n = jobs.size();
+        {
+            std::lock_guard rlock(fxs_rehyd_mu);
+            ++fxs_rehyd_gen;
+            fxs_rehyd_jobs = std::move(jobs);
+        }
+        fxs_rehyd_cv.notify_all();
+        return queued_n;
+    }
+
+    // Lends any un-lent ping-pong banks back to FXS unified VRAM immediately and starts async
+    // hottest-first background rehydration. Caller has quiesced delivery, bound device, and holds `mutex`.
+    void fxs_lend_and_start_rehydrate_locked(bool include_lent) {
+        if (!options.fxs || released || all_resident) { return; }
+        bool lent_any = false;
+        if (include_lent && per_bank > 0) {
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                if (!bank_lent[b]) {
+                    lend_bank(int(b), /*lock_mutex=*/false);
+                    lent_any = true;
+                }
+            }
+            if (lent_any) { quiet_passes = 2; }
+        }
+        if (lent_any) {
+            if (ranges_dirty) {
+                transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                         cudaMemcpyHostToDevice);
+                ranges_dirty = false;
+            }
+            upload_tables();
+            finish(copies);
+        }
+        (void)fxs_start_async_rehydrate_locked(include_lent && any_lent());
+    }
+
+    // Drains any active or remaining FXS rehydration synchronously during `idle_rebalance()`.
+    // Caller has quiesced delivery, bound device, and holds `mutex`.
+    std::size_t fxs_drain_rehydrate_locked(bool include_lent) {
+        if (!options.fxs || !files || released || all_resident) { return 0; }
+        if (!fxs_rehyd_files || !fxs_rehyd_ring) { return fxs_rehydrate_vram(include_lent); }
+        ExpertDeliveryStats delta;
+        std::size_t restored = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            (void)fxs_start_async_rehydrate_locked(include_lent);
+            for (;;) {
+                fxs_check_rehyd_error();
+                (void)fxs_issue_rehydrate(copies, 8, 8, include_lent, delta);
+                restored += fxs_land_rehydrated(/*wait_all=*/false, std::nullopt, delta);
+                bool done = false;
+                bool has_ready = false;
+                {
+                    std::lock_guard rlock(fxs_rehyd_mu);
+                    has_ready = !fxs_rehyd_ready.empty();
+                    done = fxs_rehyd_jobs.empty() && !fxs_rehyd_working && !has_ready;
+                }
+                if (done) {
+                    if (!fxs_rehyd_inflight.empty()) {
+                        finish(copies);
+                        restored += fxs_land_rehydrated(/*wait_all=*/true, std::nullopt, delta);
+                    }
+                    break;
+                }
+                if (!has_ready && fxs_rehyd_inflight.size() >= 8) {
+                    finish(copies);
+                    restored += fxs_land_rehydrated(/*wait_all=*/true, std::nullopt, delta);
+                } else if (!has_ready) {
+                    std::unique_lock rlock(fxs_rehyd_mu);
+                    fxs_rehyd_cv.wait_for(rlock, std::chrono::microseconds(250), [&] {
+                        return !fxs_rehyd_ready.empty() ||
+                               (fxs_rehyd_jobs.empty() && !fxs_rehyd_working) ||
+                               fxs_rehyd_err != nullptr;
+                    });
+                }
+            }
+        }
+        if (ranges_dirty) {
+            transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                     cudaMemcpyHostToDevice);
+            ranges_dirty = false;
+        }
+        upload_tables();
+        finish(copies);
+        slru_balance();
+        set_free();
+        counters = counters + delta;
+        return restored;
     }
 
     // Re-hydrates SSD-only experts (evicted by shrink_cache during wide prefill or displaced by
@@ -3424,14 +4051,24 @@ struct ExpertDelivery::Impl {
             }
         }
         delta.routes = routes;
-        if (prompting)
+        if (prompting) {
             layer.last_prompt.assign(call_count.begin(), call_count.begin() + experts);
+            for (int e = 0; e < experts; ++e) {
+                layer.prompt_hits[std::size_t(e)] += call_count[std::size_t(e)];
+            }
+        }
         const bool wide =
             request.width >= (options.fxs ? kFxsWideMinPairs : 0u) &&
             2 * routes >= std::uint32_t(experts);
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
+        if (options.fxs && !fxs_rehyd_inflight.empty()) {
+            ExpertDeliveryStats rdelta;
+            (void)fxs_land_rehydrated(/*wait_all=*/false,
+                                      wide ? std::nullopt : std::optional<std::size_t>(li), rdelta);
+            add(rdelta);
+        }
         step("serving, copies by kernel: assigning the call's experts",
              "serving, copies by the copy engine: assigning the call's experts");
         ++stamp;
@@ -3455,8 +4092,16 @@ struct ExpertDelivery::Impl {
         if (wide) { quiet_passes = 0; }
         if (per_bank && new_pass && ++quiet_passes >= 2) {
             // Only narrow calls ran for two passes: the banks become cache slots.
+            bool lent_now = false;
             for (std::size_t b = 0; b < banks.size(); ++b) {
-                if (!bank_lent[b]) { lend_bank(int(b)); }
+                if (!bank_lent[b]) {
+                    lend_bank(int(b));
+                    lent_now = true;
+                }
+            }
+            if (options.fxs && lent_now) {
+                std::lock_guard lock(mutex);
+                (void)fxs_start_async_rehydrate_locked(/*include_lent=*/true);
             }
         }
         // A call that came with the CPU's operands (a decode or verification call on the products
@@ -3465,6 +4110,11 @@ struct ExpertDelivery::Impl {
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
+            if (options.fxs) {
+                ExpertDeliveryStats rdelta;
+                fxs_cancel_rehydrate(rdelta);
+                add(rdelta);
+            }
             // The wide call's bank: a lent one is taken back first.
             if (k < 0) { k = pick_bank(-1); }
             if (bank_lent[std::size_t(k)]) { reclaim_bank(k, delta); }
@@ -3478,13 +4128,19 @@ struct ExpertDelivery::Impl {
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
         std::vector<std::int32_t> fxs_picked;
+        const auto fxs_recycle_call_rings = [&] {
+            for (const auto r : fxs_call_rings) { fxs_recycle_ring(r); }
+            fxs_call_rings.clear();
+        };
         const auto fxs_flush_mid_layer = [&] {
             if (!pieces.empty() || !fxs_d2h_copies.empty() ||
-                !fxs_d2h_pending.empty() || !fxs_host_release.empty()) {
+                !fxs_d2h_pending.empty() || !fxs_host_release.empty() ||
+                !fxs_call_rings.empty()) {
                 fxs_issue_d2h();
                 flush_pieces(delta, copies);
                 finish(copies);
                 fxs_commit_swaps();
+                fxs_recycle_call_rings();
                 fxs_picked.clear();
             }
         };
@@ -3524,6 +4180,7 @@ struct ExpertDelivery::Impl {
                     std::min(pools[layer.pool].slot_bytes, slot_bytes);
                 bool can_admit = true;
                 FxsStagedSsd staged_ssd;
+                std::optional<FxsRehydReady> ready_ssd;
                 std::uint64_t in_len[2]{}, in_pal[2]{}, in_off1 = 0, in_total = 0;
                 if (in_host) {
                     for (std::size_t b = 0; b < nb && b < 2; ++b) {
@@ -3536,15 +4193,30 @@ struct ExpertDelivery::Impl {
                         can_admit = false;
                     }
                 } else if (options.fxs_pal1_vram && nb == 2) {
-                    staged_ssd = fxs_stage_ssd_pal1(li, e, slot_cap, delta);
-                    if (!staged_ssd.ok) { can_admit = false; }
-                    else {
-                        in_len[0] = staged_ssd.len[0];
-                        in_len[1] = staged_ssd.len[1];
-                        in_pal[0] = staged_ssd.pal[0];
-                        in_pal[1] = staged_ssd.pal[1];
-                        in_off1   = staged_ssd.off1;
-                        in_total  = staged_ssd.total;
+                    ready_ssd = fxs_try_pop_ready(li, e);
+                    if (ready_ssd && ready_ssd->packed_pal1 && ready_ssd->total_copy <= slot_cap) {
+                        in_len[0] = ready_ssd->len[0];
+                        in_len[1] = ready_ssd->len[1];
+                        in_pal[0] = ready_ssd->pal[0];
+                        in_pal[1] = ready_ssd->pal[1];
+                        in_off1   = ready_ssd->buf_off[1];
+                        in_total  = ready_ssd->total_copy;
+                        delta.read_bytes += ready_ssd->read_bytes;
+                    } else {
+                        if (ready_ssd) {
+                            fxs_recycle_ring(ready_ssd->ring_idx);
+                            ready_ssd.reset();
+                        }
+                        staged_ssd = fxs_stage_ssd_pal1(li, e, slot_cap, delta);
+                        if (!staged_ssd.ok) { can_admit = false; }
+                        else {
+                            in_len[0] = staged_ssd.len[0];
+                            in_len[1] = staged_ssd.len[1];
+                            in_pal[0] = staged_ssd.pal[0];
+                            in_pal[1] = staged_ssd.pal[1];
+                            in_off1   = staged_ssd.off1;
+                            in_total  = staged_ssd.total;
+                        }
                     }
                 } else {
                     for (std::size_t b = 0; b < nb && b < 2; ++b) {
@@ -3704,6 +4376,11 @@ struct ExpertDelivery::Impl {
                                 pieces.push_back(std::move(piece));
                                 fxs_host_release.push_back({li, e, std::uint8_t(b), h_src});
                             }
+                        } else if (ready_ssd) {
+                            transfer(copies, dst_base, fxs_rehyd_slot_ptr(ready_ssd->ring_idx),
+                                     std::size_t(in_total), cudaMemcpyHostToDevice);
+                            fxs_call_rings.push_back(ready_ssd->ring_idx);
+                            delta.copied_bytes += in_total;
                         } else {
                             transfer(copies, dst_base, staged_ssd.ptr, std::size_t(in_total),
                                      cudaMemcpyHostToDevice);
@@ -3850,6 +4527,7 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: waiting for the call's copies",
              "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
+        fxs_recycle_call_rings();
         check_rans();
         if (timed) {
             float milliseconds = 0;
@@ -3899,7 +4577,11 @@ struct ExpertDelivery::Impl {
         if (options.fxs) { fxs_commit_swaps(); }
         ExpertDeliveryStats delta;
         if (!call_wide) {
-            if (queued.empty() && ahead.bank < 0) { return; }
+            std::size_t fxs_issued = 0;
+            if (options.fxs) {
+                fxs_issued = fxs_issue_rehydrate(rounds, 2, kFxsRehydMaxInflight, any_lent(), delta);
+            }
+            if (queued.empty() && ahead.bank < 0 && fxs_issued == 0) { return; }
             issue_rounds(delta);
             if (ahead.bank >= 0) { fill_ahead(served, delta); }
             delta.service_seconds = std::chrono::duration<double>(
@@ -4111,6 +4793,8 @@ struct ExpertDelivery::Impl {
         ahead.bank = -1;
         fxs_d2h_copies.clear();
         ninfer::wait_for_stream(copies);
+        for (const auto r : fxs_call_rings) { fxs_recycle_ring(r); }
+        fxs_call_rings.clear();
         ninfer::wait_for_stream(ahead_copies);
         if (fxs_d2h) { ninfer::wait_for_stream(fxs_d2h); }
         if (copy_kernel) {
@@ -4169,7 +4853,21 @@ struct ExpertDelivery::Impl {
         for (auto stream : {copies, rounds, ahead_copies, fxs_d2h}) {
             if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
-        if (options.fxs) { fxs_commit_swaps(); }
+        if (options.fxs) {
+            fxs_commit_swaps();
+            if (!fxs_rehyd_inflight.empty()) {
+                ExpertDeliveryStats rdelta;
+                (void)fxs_land_rehydrated(/*wait_all=*/true, std::nullopt, rdelta);
+                if (ranges_dirty) {
+                    transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                             cudaMemcpyHostToDevice);
+                    ranges_dirty = false;
+                }
+                upload_tables();
+                finish(copies);
+                add(rdelta);
+            }
+        }
         check_rans();
     }
 
@@ -4187,6 +4885,7 @@ struct ExpertDelivery::Impl {
         for (const auto& pool : pools) { counts.push_back(pool.count); }
         const auto keep = trim_pools(before - std::min(before, drop), counts);
         ExpertDeliveryStats delta;
+        if (options.fxs) { fxs_cancel_rehydrate(delta); }
         land();
         for (const auto& d : queued) {
             if (slots[std::size_t(d.slot)].layer >= 0) { evict(d.slot, delta); }
@@ -4224,8 +4923,10 @@ struct ExpertDelivery::Impl {
                     auto& ps      = slots[std::size_t(s)];
                     const auto vl = std::size_t(ps.layer);
                     const auto ve = ps.expert;
-                    if (!fxs_free_lent.empty()) {
-                        // Rescue evicted persistent slot into a free lent VRAM slot (D2D).
+                    if (!prompting && !fxs_free_lent.empty()) {
+                        // Rescue evicted persistent slot into a free lent VRAM slot (D2D) during
+                        // narrow decode KV growth (during prompt_phase, wide Layer 0 reclaims lent
+                        // banks immediately, so host swap rescue below preserves hot slots better).
                         const auto l = fxs_free_lent.back();
                         fxs_free_lent.pop_back();
                         transfer(copies, lent_base(l), slot_base(s), pool.slot_bytes,
@@ -4478,15 +5179,22 @@ void ExpertDelivery::prompt_phase(bool active) {
     auto& p = *impl_;
     if (!p.options.tier.cost_aware || p.prompting == active) return;
     drain();
+    DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     p.prompting = active;
     for (std::size_t l = 0; l < p.layers.size(); ++l) {
+        if (active) {
+            std::fill(p.layers[l].prompt_hits.begin(), p.layers[l].prompt_hits.end(), 0);
+        }
         auto& histogram = p.layers[l].last_prompt;
         if (!active && !histogram.empty()) {
             p.tier->prompt(l, histogram, float(p.options.top_k));
             p.settle_pending = true;
         }
         histogram.clear();
+    }
+    if (!active && p.options.fxs) {
+        p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
     }
 }
 
@@ -4498,27 +5206,8 @@ std::size_t ExpertDelivery::idle_rebalance() {
         drain();
         DeviceBinding bind(p.rank.device);
         std::lock_guard lock(p.mutex);
-        bool lent_any = false;
-        if (p.per_bank > 0) {
-            for (std::size_t b = 0; b < p.banks.size(); ++b) {
-                if (!p.bank_lent[b]) {
-                    p.lend_bank(int(b), /*lock_mutex=*/false);
-                    lent_any = true;
-                }
-            }
-            if (lent_any) { p.quiet_passes = 2; }
-        }
-        const std::size_t restored = p.fxs_rehydrate_vram(/*include_lent=*/true);
-        if (lent_any && restored == 0) {
-            if (p.ranges_dirty) {
-                p.transfer(p.copies, p.lent_ranges.p, p.host_ranges->data(), p.host_ranges->size(),
-                           cudaMemcpyHostToDevice);
-                p.ranges_dirty = false;
-            }
-            p.upload_tables();
-            p.finish(p.copies);
-        }
-        return restored;
+        p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
+        return p.fxs_drain_rehydrate_locked(/*include_lent=*/true);
     }
     if (!p.options.lock_primed || !p.options.tier.cost_aware || !p.files) return 0;
     drain();
@@ -4730,9 +5419,14 @@ void ExpertDelivery::invalidate() {
     }
     for (auto& pool : p.pools) { Impl::reset_free(pool); }
     if (p.options.fxs) {
+        ExpertDeliveryStats rdelta;
+        p.fxs_cancel_rehydrate(rdelta);
         p.slru_reset();
         p.fxs_free_lent.clear();
         p.fxs_evicted_ssd.clear();
+        for (auto& layer : p.layers) {
+            std::fill(layer.prompt_hits.begin(), layer.prompt_hits.end(), 0);
+        }
     }
     p.ahead.bank = -1;
     for (auto& bank : p.bank_state) {
@@ -4786,6 +5480,10 @@ void ExpertDelivery::release_device_backing() {
     if (p.released) { return; }
     drain();
     DeviceBinding bind(p.rank.device);
+    if (p.options.fxs) {
+        ExpertDeliveryStats rdelta;
+        p.fxs_cancel_rehydrate(rdelta);
+    }
     p.all_resident = false;
     p.each_storage([](Storage& storage) { storage.release_backing(); });
     p.released = true;
@@ -5187,8 +5885,9 @@ std::uint64_t ExpertDelivery::grow_cache() {
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     std::uint64_t grew = p.grow();
-    if (p.options.fxs && grew > 0 && !p.fxs_evicted_ssd.empty()) {
-        (void)p.fxs_rehydrate_vram(/*include_lent=*/false);
+    (void)grew;
+    if (p.options.fxs) {
+        p.fxs_lend_and_start_rehydrate_locked(/*include_lent=*/true);
     }
     if (p.rans_tier.growable &&
         p.rans_tier.growable.mapped_bytes() < p.tier_arena.capacity()) {
