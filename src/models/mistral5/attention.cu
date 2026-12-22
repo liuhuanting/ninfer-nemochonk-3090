@@ -585,7 +585,7 @@ constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 
 // never live in shared memory at the same time, so one tile buffer serves both (45.5 -> 29.0 KiB,
 // freeing L1/SMEM capacity on sm_86).
 template <KvForm F>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(128, F != KvForm::Bf16 ? 3 : 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
@@ -762,34 +762,32 @@ __global__ void __launch_bounds__(128, 2)
             cp_wait<1>();
         }
         __syncthreads(); // the tile's values and its probabilities
-        float z[8][4] = {};
 #    pragma unroll
-        for (int k = 0; k < kTile; k += 16) {
-            unsigned u[3][4];
+        for (int j = 0; j < 8; j += 2) {
+            float z[2][4] = {};
 #    pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                ldmatrix_x4(u[i][0], u[i][1], u[i][2], u[i][3],
-                            smem_addr(&probs[i][lane & 15][k + 8 * (lane >> 4)]));
-            }
-#    pragma unroll
-            for (int j = 0; j < 8; j += 2) {
+            for (int k = 0; k < kTile; k += 16) {
                 unsigned b[4];
                 ldmatrix_x4_t(b[0], b[1], b[2], b[3],
                               smem_addr(&tiles[Fp8 ? 0 : 1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
                                               [64 * warp + 8 * j + 8 * (lane >> 4)]));
 #    pragma unroll
-                for (int i = 0; i < 6; ++i) {
-                    auto& f       = z[j + i % 2];
-                    const auto& v = u[i / 2];
-                    mma_bf16(f[0], f[1], f[2], f[3], v[0], v[1], v[2], v[3], b[2 * (i % 2)],
-                             b[2 * (i % 2) + 1]);
+                for (int pi = 0; pi < 3; ++pi) {
+                    unsigned u[4];
+                    ldmatrix_x4(u[0], u[1], u[2], u[3],
+                                smem_addr(&probs[pi][lane & 15][k + 8 * (lane >> 4)]));
+                    mma_bf16(z[0][0], z[0][1], z[0][2], z[0][3], u[0], u[1], u[2], u[3], b[0], b[1]);
+                    mma_bf16(z[1][0], z[1][1], z[1][2], z[1][3], u[0], u[1], u[2], u[3], b[2], b[3]);
                 }
             }
-        }
 #    pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            float& f = acc[i / 4][i % 4];
-            f        = __fadd_rn(__fmul_rn(f, decay[i % 4 / 2]), z[i / 4][i % 4]);
+            for (int jj = 0; jj < 2; ++jj) {
+#    pragma unroll
+                for (int ti = 0; ti < 4; ++ti) {
+                    acc[j + jj][ti] =
+                        __fadd_rn(__fmul_rn(acc[j + jj][ti], decay[ti >> 1]), z[jj][ti]);
+                }
+            }
         }
         __syncthreads(); // every warp has read the values, probabilities and maxima
         if constexpr (Fp8) {
