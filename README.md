@@ -2,6 +2,10 @@
 
 **Run Mistral 5 Nano (95B total, 7B active) on one RTX 3090 with 24 GB VRAM and 32 GB system RAM.**
 
+> **[Download Unbound for NInfer on Hugging Face](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer)** · 57.8 GiB · NInfer v4 · No conversion required.
+>
+> [Download, verify and run](#download-unbound-for-ninfer) with the RTX 3090 launch settings below.
+
 This fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) speeds up interactive generation and long prompts without dropping selected experts. On the reference RTX 3090, **NemoChonk Preview** reached **91.17 tok/s** on `bench_quick` and **70.08 s** to first token on a 215K-token prompt. The [launch example](#recommended-3090--32-gb-launch-config) uses **Unbound**, a separate fine-tune tested for loading and text generation, not for these benchmarks.
 
 > **Target hardware:** Any NVIDIA RTX 3090 (`24 GB` VRAM, Ampere `sm_86`) · `32 GB` system RAM target (`~30.7 GiB` usable on Linux; scales up cleanly to `64 GB+` hosts) · NVMe SSD  
@@ -145,18 +149,32 @@ cmake --build build-sm86 --parallel
 
 ---
 
+## Download Unbound for NInfer
+
+The [ready-to-run NInfer v4 release](https://huggingface.co/schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer) contains the same `.ninfer` file tested on the reference RTX 3090. You don't need the original checkpoint or a conversion step.
+
+On a 32 GB system, **stop any running model servers before downloading**. From the repository root, use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) to download the model and verify its SHA-256:
+
+```bash
+hf download schlambo/Mistral-5-Nano-95B-A7B-Unbound-NInfer \
+  Mistral-5-Nano-95B-A7B-Unbound-MXFP4-ninferall-v4.ninfer \
+  SHA256SUMS.txt LICENSE.md NOTICE \
+  --local-dir ./models/unbound
+(cd ./models/unbound && sha256sum -c SHA256SUMS.txt)
+```
+
+Check for `OK` before launching. To reproduce the conversion yourself, use [Mistral-5-Nano-95B-A7B-Unbound by nokeep](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound) with the [`mistral5_mxfp4` recipe](docs/weight-conversion.md).
+
 ## Recommended 3090 + 32 GB launch config
 
-The same build serves Preview, Uncensored v2 and [Mistral-5-Nano-95B-A7B-Unbound by nokeep](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound). For Unbound, use the original consolidated checkpoint and the [`mistral5_mxfp4` conversion recipe](docs/weight-conversion.md) to produce a v4 `.ninfer` file. On a 32 GB system, **stop the running model before downloading or converting weights**: the server alone can occupy nearly all available RAM.
-
-Unbound loaded with a 262,144-token context limit and returned a text completion on the reference system. That checks startup and generation, not full-context recall or throughput. For another compatible artifact, change both the file path and `--model-id` below.
+Unbound loaded with a 262,144-token context limit and returned a text completion on the reference system. That checks startup and generation, not full-context recall or throughput. To serve Preview or Uncensored v2 instead, change both the file path and `--model-id` below.
 
 Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host allocations succeed. Recommended OS settings for hybrid CPU+GPU execution: `performance` CPU governor and `sudo nvidia-smi -pm 1`.
 
 ```bash
 export NINFER_NO_FUSED_NARROW=1   # required: fused narrow path stays off (see narrow-fusion notes)
 ./build-sm86/apps/ninfer-serve \
-  /path/to/Mistral-5-Nano-95B-A7B-Unbound-MXFP4-ninferall-v4.ninfer \
+  ./models/unbound/Mistral-5-Nano-95B-A7B-Unbound-MXFP4-ninferall-v4.ninfer \
   --model-id Mistral-5-Nano-95B-A7B-Unbound \
   --max-concurrency 1 \
   --host 0.0.0.0 --port 8080 \
