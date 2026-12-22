@@ -1082,7 +1082,7 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
 // (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
 void attention(int base, int n, bool fp8, bool round_kv) {
     constexpr int C = k::cache_width;
-    const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
+    const int end = base + n, rows = n < 16 ? n : (n >= 64 ? 128 : 32), row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
     Array<float> parts(std::size_t(n) * k::attention_parts);
@@ -1670,6 +1670,9 @@ int main() {
             attention(6000, 17, fp8, round_kv);
             attention(21003, 34, fp8, round_kv);
         }
+        // Exercise wide-tile FP8 indexer (index_tc_t64_8w_kernel: full 64-tok & partial 36-tok CTAs).
+        attention(index_top - 20, 64, true, true);
+        attention(6000, 100, true, true);
         for (const auto& [form, name, key_bound, value_bound] :
              {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
               std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},

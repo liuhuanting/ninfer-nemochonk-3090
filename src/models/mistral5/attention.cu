@@ -35,7 +35,7 @@ __device__ __forceinline__ unsigned sortable(float f) {
 // Block (x, y): sixteen tokens against every gridDim.x-th tile of 64 keys. The tokens' four heads
 // lie eight rows apart in shared memory, so that one thread holds all four dots of its token and
 // adds their weighted positive parts in head order. After the scores come the largest of every 32.
-constexpr int kIndexTokens = 16, kIndexKeys = 64, kIndexPitch = 136;
+constexpr int kIndexTokens = 16, kIdxTile = 64, kIndexKeys = 64, kIndexPitch = 136;
 
 // FP8 rows reach shared memory through registers: a thread loads its four 16-code pieces of the
 // next tile while the block scores this one, and widens them to BF16 after.
@@ -177,6 +177,151 @@ __global__ void __launch_bounds__(128)
         largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
         if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
         if constexpr (Fp8) { put((tile / gridDim.x & 1) ^ 1); }
+    }
+#endif
+}
+
+// Wide-chunk FP8 index scoring: 64 tokens/CTA across 8 M-warps (256 threads, 2 CTAs/SM),
+// sharing the 34.8 KiB double-buffered ks[2][64][136] buffer to cut FP8 key DRAM reads 4x
+// and double SM occupancy while preserving exact MMA and head-accumulation order.
+__global__ void __launch_bounds__(256, 2)
+    index_tc_t64_8w_kernel(Attention a, const void* __restrict__ cache, const int* position,
+                           int first, int rows, int keys_end, int stride) {
+#if !defined(NINFER_PRE_SM80_DEVICE)
+    static_assert(kIndexKeys == kIdxTile);
+    __shared__ __align__(16) B ks[2][kIndexKeys][kIndexPitch]; // 34,816 B
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
+    const int wm     = warp; // 8 M-warps x 8 tokens = 64 tokens
+    const int t0     = first + int(blockIdx.y) * kIdxTile;
+    const int tokens = min(kIdxTile, rows - int(blockIdx.y) * kIdxTile);
+    const int end    = *position + t0 + tokens;
+
+    unsigned q[8][2][4];
+    for (int grp = 0; grp < 4; ++grp) {
+        auto& qs = ks[0];
+        for (int i = tid; i < 64 * 16; i += 256) {
+            const int row = i / 16, piece = i % 16;
+            const int token = grp * 16 + row / 32 * 8 + row % 8, h = row % 32 / 8;
+            *reinterpret_cast<uint4*>(&qs[row][8 * piece]) =
+                token < tokens ? *reinterpret_cast<const uint4*>(
+                                     a.idx_q + (std::int64_t(4) * (t0 + token) + h) * 128 +
+                                     8 * piece)
+                               : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        if ((wm >> 1) == grp) {
+            const int lwm = wm & 1;
+#    pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                auto& r = q[i / 2][i % 2];
+                ldmatrix_x4(r[0], r[1], r[2], r[3],
+                            smem_addr(&qs[32 * lwm + 16 * (i % 2) + (lane & 15)]
+                                         [16 * (i / 2) + 8 * (lane >> 4)]));
+            }
+        }
+        __syncthreads();
+    }
+
+    const int token      = 8 * wm + g;
+    const int causal_end = *position + t0 + token + 1;
+    float w[4];
+#    pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        w[h] = token < tokens ? get(a.idx_weight, 4 * (t0 + token) + h) : 0.f;
+    }
+    auto* scores = a.scores + std::int64_t(int(blockIdx.y) * kIdxTile + token) * stride;
+    auto* most   = scores + keys_end;
+
+    uint4 codes[2];
+    unsigned scale[2];
+    const RowLayout layout = row_layout(a.form);
+    const auto fetch       = [&](int tile) {
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int piece = i * 256 + tid, key = tile * kIndexKeys + piece / 8;
+            codes[i]        = make_uint4(0, 0, 0, 0);
+            scale[i]        = 0;
+            if (key < end) {
+                const auto* row =
+                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                codes[i] = __ldcg(
+                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
+                scale[i] = row[layout.index_scale];
+            }
+        }
+    };
+    const auto put = [&](int buffer) {
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int piece = i * 256 + tid;
+            uint4 lo, hi;
+            widen16(codes[i], scale[i], lo, hi);
+            auto* to = &ks[buffer][piece / 8][16 * (piece % 8)];
+            *reinterpret_cast<uint4*>(to)     = lo;
+            *reinterpret_cast<uint4*>(to + 8) = hi;
+        }
+    };
+
+    int tile = blockIdx.x;
+    fetch(tile);
+    put(0);
+    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+        __syncthreads();
+        fetch(tile + gridDim.x);
+        const auto& keys     = ks[tile / gridDim.x & 1];
+        const bool in_causal = (token < tokens) && (tile * kIndexKeys < causal_end);
+#    pragma unroll
+        for (int wn = 0; wn < 2; ++wn) {
+            float c[2][4][4];
+#    pragma unroll
+            for (int i = 0; i < 32; ++i) { c[i / 16][i / 4 % 4][i % 4] = 0.f; }
+#    pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                unsigned b[4][2];
+#    pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    ldmatrix_x4(b[2 * i][0], b[2 * i][1], b[2 * i + 1][0], b[2 * i + 1][1],
+                                smem_addr(&keys[32 * wn + 16 * i + (lane & 7) + 8 * (lane >> 4)]
+                                               [16 * k + 8 * ((lane >> 3) & 1)]));
+                }
+#    pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    auto& z       = c[i / 4][i % 4];
+                    const auto& u = q[k][i / 4];
+                    mma_bf16(z[0], z[1], z[2], z[3], u[0], u[1], u[2], u[3], b[i % 4][0],
+                             b[i % 4][1]);
+                }
+            }
+            unsigned largest       = 0;
+            const int grp_base     = tile * kIndexKeys + 32 * wn;
+            const bool full_causal = grp_base + 32 <= causal_end;
+#    pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                float z[2] = {};
+#    pragma unroll
+                for (int h = 0; h < 4; ++h) {
+#    pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        z[j] = fmaf(fmaxf(0.f, c[h / 2][n][2 * (h % 2) + j]), w[h], z[j]);
+                    }
+                }
+                const uint2 v = make_uint2(sortable(z[0]), sortable(z[1]));
+                const int k0  = grp_base + 8 * n + 2 * (lane & 3);
+                if (full_causal) {
+                    largest = max(largest, max(v.x, v.y));
+                } else {
+                    if (k0 < causal_end) { largest = max(largest, v.x); }
+                    if (k0 + 1 < causal_end) { largest = max(largest, v.y); }
+                }
+                if (in_causal) { *reinterpret_cast<uint2*>(scores + k0) = v; }
+            }
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
+            if (in_causal && grp_base < causal_end && !(lane & 3)) {
+                most[2 * tile + wn] = largest;
+            }
+        }
+        put((tile / gridDim.x & 1) ^ 1);
     }
 #endif
 }
@@ -440,7 +585,7 @@ constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 
 // never live in shared memory at the same time, so one tile buffer serves both (45.5 -> 29.0 KiB,
 // freeing L1/SMEM capacity on sm_86).
 template <KvForm F>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(128, F != KvForm::Bf16 ? 3 : 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
@@ -617,34 +762,32 @@ __global__ void __launch_bounds__(128, 2)
             cp_wait<1>();
         }
         __syncthreads(); // the tile's values and its probabilities
-        float z[8][4] = {};
 #    pragma unroll
-        for (int k = 0; k < kTile; k += 16) {
-            unsigned u[3][4];
+        for (int j = 0; j < 8; j += 2) {
+            float z[2][4] = {};
 #    pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                ldmatrix_x4(u[i][0], u[i][1], u[i][2], u[i][3],
-                            smem_addr(&probs[i][lane & 15][k + 8 * (lane >> 4)]));
-            }
-#    pragma unroll
-            for (int j = 0; j < 8; j += 2) {
+            for (int k = 0; k < kTile; k += 16) {
                 unsigned b[4];
                 ldmatrix_x4_t(b[0], b[1], b[2], b[3],
                               smem_addr(&tiles[Fp8 ? 0 : 1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
                                               [64 * warp + 8 * j + 8 * (lane >> 4)]));
 #    pragma unroll
-                for (int i = 0; i < 6; ++i) {
-                    auto& f       = z[j + i % 2];
-                    const auto& v = u[i / 2];
-                    mma_bf16(f[0], f[1], f[2], f[3], v[0], v[1], v[2], v[3], b[2 * (i % 2)],
-                             b[2 * (i % 2) + 1]);
+                for (int pi = 0; pi < 3; ++pi) {
+                    unsigned u[4];
+                    ldmatrix_x4(u[0], u[1], u[2], u[3],
+                                smem_addr(&probs[pi][lane & 15][k + 8 * (lane >> 4)]));
+                    mma_bf16(z[0][0], z[0][1], z[0][2], z[0][3], u[0], u[1], u[2], u[3], b[0], b[1]);
+                    mma_bf16(z[1][0], z[1][1], z[1][2], z[1][3], u[0], u[1], u[2], u[3], b[2], b[3]);
                 }
             }
-        }
 #    pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            float& f = acc[i / 4][i % 4];
-            f        = __fadd_rn(__fmul_rn(f, decay[i % 4 / 2]), z[i / 4][i % 4]);
+            for (int jj = 0; jj < 2; ++jj) {
+#    pragma unroll
+                for (int ti = 0; ti < 4; ++ti) {
+                    acc[j + jj][ti] =
+                        __fadd_rn(__fmul_rn(acc[j + jj][ti], decay[ti >> 1]), z[jj][ti]);
+                }
+            }
         }
         __syncthreads(); // every warp has read the values, probabilities and maxima
         if constexpr (Fp8) {
@@ -773,11 +916,18 @@ void select_positions(Attention a, const void* cache, const int* position, int l
     for (int first = 0; first < n; first += rows) {
         const int m = std::min(n - first, rows);
         if (tiles) {
-            const int y = (m + kIndexTokens - 1) / kIndexTokens;
-            const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            const auto kernel =
-                a.form != KvForm::Bf16 ? index_tc_kernel<true> : index_tc_kernel<false>;
-            kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+            if (a.form != KvForm::Bf16 && m >= kIdxTile) {
+                const int y = (m + kIdxTile - 1) / kIdxTile;
+                const int x = std::clamp((3 * sms + y - 1) / y, 1, keys / kIndexKeys);
+                index_tc_t64_8w_kernel<<<dim3(x, y), 256, 0, stream>>>(a, cache, position, first, m,
+                                                                       keys, stride);
+            } else {
+                const int y = (m + kIndexTokens - 1) / kIndexTokens;
+                const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
+                const auto kernel =
+                    a.form != KvForm::Bf16 ? index_tc_kernel<true> : index_tc_kernel<false>;
+                kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+            }
         } else {
             const auto kernel = a.form != KvForm::Bf16 ? index_kernel<true> : index_kernel<false>;
             kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,
