@@ -1256,7 +1256,10 @@ public:
     [[nodiscard]] FakeReleaseResult
     release_continuation(FakeContinuationHandle&& continuation) noexcept {
         released_continuations.push_back(continuation.id);
-        if (capture_feasible_after_release) { capture_assessment.physically_feasible = true; }
+        if (capture_feasible_after_release) {
+            if (releases_until_feasible <= 1) { capture_assessment.physically_feasible = true; }
+            else { --releases_until_feasible; }
+        }
         released_continuation_keys.push_back(continuation.content_key);
         advance_revision();
         return FakeReleaseResult{.status = ConsumeStatus::Consumed};
@@ -1337,6 +1340,7 @@ public:
     std::vector<std::uint32_t> observed_recency_ids;
     std::uint64_t pressure_target_assessments = 0;
     bool capture_feasible_after_release        = false;
+    std::uint32_t releases_until_feasible      = 1;
     std::uint64_t start_calls                 = 0;
     std::uint64_t finish_calls                = 0;
     std::uint64_t abort_calls                 = 0;
@@ -4246,6 +4250,36 @@ void test_private_only_capture_reclaims_stale_resident_by_publication_order() {
 
 }
 
+// Freeing a single stale resident is not always enough: the capture may need more headroom
+// than the oldest resident frees. Reclamation must keep going — oldest first — until the
+// capture is physically feasible or no reclaimable resident is left.
+void test_private_only_capture_reclaims_until_feasible() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest r1 = start_active(manager, program, 361, make_base(361), 7);
+    (void)finish_active(manager, program, r1);
+    const ActiveRequest r2 = start_active(manager, program, 362, make_base(362), 5);
+    (void)finish_active(manager, program, r2);
+
+    const ActiveRequest active              = start_active(manager, program, 363, make_base(363), 9);
+    program.capture_feasible_after_release  = true;
+    program.releases_until_feasible         = 2;   // feasible only after TWO reclaims
+    program.capture_assessment              = FakeCaptureAssessment{
+                     .shortlist_key          = FakeShortlistKey{.digest = 363, .frontier = 64},
+                     .protected_rebuild_work = PrefillWork{.tokens = 64},
+                     .publishes_private      = true,
+                     .publishes_shared       = false,
+                     .physically_feasible    = false,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 73}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "looped reclamation did not keep reclaiming until the capture became feasible");
+    require(program.released_continuations.size() == 2,
+            "looped reclamation released the wrong number of continuations");
+}
+
 void test_stale_reclamation_prefers_the_oldest_publication_order() {
     FakeManager manager = make_manager(1, 4, 1);
     FakeProgram program;
@@ -5661,6 +5695,8 @@ int main() {
              test_aborted_shared_capture_start_rolls_back_logical_claims);
     run_test("stale private reclamation by publication order",
              test_private_only_capture_reclaims_stale_resident_by_publication_order);
+    run_test("looped reclamation until feasible",
+             test_private_only_capture_reclaims_until_feasible);
     run_test("stale reclamation prefers oldest publication order",
              test_stale_reclamation_prefers_the_oldest_publication_order);
     run_test("zero-value private capture skips the pressure search",

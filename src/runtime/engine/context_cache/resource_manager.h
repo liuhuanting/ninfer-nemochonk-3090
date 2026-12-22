@@ -1145,17 +1145,28 @@ public:
             // edge belongs to a finished conversation.  Reclaim the oldest such resident, and only
             // after normal arbitration has already declined to produce a plan.
             if (private_only_pressure && private_baseline.publishes_private &&
-                !private_baseline.physically_feasible &&
-                reclaim_stale_private_resident(program, lane)) {
-                private_baseline =
-                    program.inspect_capture(offer, nullptr, nullptr, std::nullopt, false);
-                private_replacement.reset();
-                if (!private_baseline.private_replacement_candidates.empty()) {
-                    private_replacement = select_long_anchor_replacement(
-                        private_baseline.private_replacement_candidates,
-                        private_baseline.shortlist_key.frontier);
-                    private_baseline = program.inspect_capture(offer, nullptr, nullptr,
-                                                               private_replacement, false);
+                !private_baseline.physically_feasible) {
+                // Freeing one stale resident is not always enough: the capture may need more
+                // headroom than the oldest resident releases.  Keep reclaiming — oldest first —
+                // until the capture is physically feasible or no reclaimable resident is left.
+                // The loop is bounded: reclaim_stale_private_resident returns false once the
+                // catalog holds no finished-conversation resident left to give up.
+                bool reclaimed_any = false;
+                while (!private_baseline.physically_feasible &&
+                       reclaim_stale_private_resident(program, lane)) {
+                    reclaimed_any = true;
+                    private_baseline =
+                        program.inspect_capture(offer, nullptr, nullptr, std::nullopt, false);
+                }
+                if (reclaimed_any) {
+                    private_replacement.reset();
+                    if (!private_baseline.private_replacement_candidates.empty()) {
+                        private_replacement = select_long_anchor_replacement(
+                            private_baseline.private_replacement_candidates,
+                            private_baseline.shortlist_key.frontier);
+                        private_baseline = program.inspect_capture(offer, nullptr, nullptr,
+                                                                   private_replacement, false);
+                    }
                 }
             }
             if (!private_baseline.publishes_private || !private_baseline.physically_feasible) {
