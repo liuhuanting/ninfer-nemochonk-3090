@@ -207,6 +207,15 @@ public:
 
     [[nodiscard]] std::size_t occupied_bytes() const noexcept { return occupied_bytes_; }
 
+    [[nodiscard]] std::size_t occupied_allocations() const noexcept { return occupied_allocations_; }
+
+    // Live-allocation count derived from descriptor bookkeeping. Unlike the parallel
+    // occupied_allocations_ counter this cannot desync from occupied_bytes(): both follow the
+    // same descriptor activate/release transitions.
+    [[nodiscard]] std::size_t active_allocations() const noexcept {
+        return descriptors_.size() - free_descriptors_.size();
+    }
+
     [[nodiscard]] std::size_t free_bytes() const noexcept {
         return capacity_bytes_ - occupied_bytes_;
     }
@@ -270,6 +279,7 @@ private:
     std::unique_ptr<HostPages> backing_;
     std::size_t capacity_bytes_ = 0;
     std::size_t occupied_bytes_ = 0;
+    std::size_t occupied_allocations_ = 0;
     std::vector<HostKVPageLayout> layouts_;
     std::vector<Descriptor> descriptors_;
     std::vector<std::uint32_t> free_descriptors_;

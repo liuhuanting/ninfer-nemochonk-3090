@@ -1476,6 +1476,7 @@ struct Qwen4ExpCore::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_kv_occupied_entries = static_cast<std::uint32_t>(store.images().size());
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
@@ -1797,6 +1798,7 @@ struct Qwen4ExpCore::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_kv_occupied_entries = static_cast<std::uint32_t>(store.images().size());
     }
 
     // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
@@ -2063,6 +2065,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_kv_occupied_entries = static_cast<std::uint32_t>(store.images().size());
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -2095,6 +2098,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += copied;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_kv_occupied_entries = static_cast<std::uint32_t>(store.images().size());
         return true;
     }
 

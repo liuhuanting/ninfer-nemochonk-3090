@@ -2715,6 +2715,10 @@ qwen3_5::PhysicalUsageSnapshot ProgramImpl::physical_usage() const noexcept {
         .device_main_kv_lease_pages    = lease(text_kv_pages),
         .device_backend_kv_lease_pages = lease(backend_kv_pages),
         .host_kv_bytes                 = usage.host.kv_bytes,
+        // Counted from the arena's live allocations so it stays consistent with host_kv_bytes above.
+        .host_kv_extent_count          = (host_kv_arena != nullptr
+                                              ? static_cast<std::uint32_t>(host_kv_arena->active_allocations())
+                                              : 0U),
     };
 }
 

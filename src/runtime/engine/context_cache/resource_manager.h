@@ -1581,6 +1581,7 @@ public:
         out.device_main_kv_lease_pages       = usage.device_main_kv_lease_pages;
         out.device_backend_kv_lease_pages    = usage.device_backend_kv_lease_pages;
         out.host_kv_occupied_bytes           = usage.host_kv_bytes;
+        out.host_kv_occupied_entries         = usage.host_kv_extent_count;
         std::uint64_t shared_references      = 0;
         for (std::uint32_t lane = 0; lane < lane_count_; ++lane) {
             if (active_[lane].occupied) {

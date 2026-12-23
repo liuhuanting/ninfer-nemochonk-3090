@@ -317,6 +317,7 @@ std::optional<HostKVAllocation> HostKVArena::allocate(const HostKVPageLayout& la
     descriptor.pages       = pages;
     descriptor.active      = true;
     occupied_bytes_ += bytes;
+    ++occupied_allocations_;
     bump_revision();
     return HostKVAllocation(*this, descriptor_index, descriptor.generation);
 }
@@ -578,6 +579,7 @@ std::pair<HostKVAllocation, HostKVAllocation> HostKVArena::split(HostKVAllocatio
     right.layout = original.layout;
     right.pages  = right_pages;
     right.active = true;
+    ++occupied_allocations_;
 
     increment_generation(original.generation);
     original.pages                       = page_offset;
@@ -630,6 +632,7 @@ bool HostKVArena::release_descriptor(std::uint32_t descriptor_index,
 
     const FreeExtent released{descriptor.offset, descriptor.bytes};
     occupied_bytes_ -= descriptor.bytes;
+    --occupied_allocations_;
     descriptor.active = false;
     descriptor.offset = 0;
     descriptor.bytes  = 0;

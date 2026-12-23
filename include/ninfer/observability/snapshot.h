@@ -186,6 +186,10 @@ struct RuntimeStats {
     std::uint32_t device_main_kv_lease_pages           = 0;
     std::uint32_t device_backend_kv_lease_pages        = 0;
     std::size_t host_kv_occupied_bytes                 = 0;
+    // Occupied Host-KV extents: the host-KV extent store's live entry count. Each extent is a
+    // group of KV pages spilled to the host arena (the arena is fed exclusively by the extent
+    // store), so this tracks the real host-KV cache population, not the continuation catalog.
+    std::uint32_t host_kv_occupied_entries             = 0;
     std::uint64_t pressure_private_owners_degraded     = 0;
     std::uint64_t pressure_private_owners_demoted      = 0;
     std::uint64_t pressure_private_owners_evicted      = 0;

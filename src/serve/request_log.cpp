@@ -1246,6 +1246,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                            {"device_backend_kv_lease_pages", current.device_backend_kv_lease_pages},
                            {"device_kv_tokens", current.device_kv_occupied_tokens},
                            {"host_kv_bytes", current.host_kv_occupied_bytes},
+                           {"host_kv_entries", current.host_kv_occupied_entries},
                            {"shared_active_references", current.shared_active_references}}},
         {"actual_transfer_seconds", monotonic_delta(previous.actual_context_transfer_seconds,
                                                     current.actual_context_transfer_seconds)}};

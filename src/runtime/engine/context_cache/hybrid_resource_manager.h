@@ -351,6 +351,7 @@ public:
         out.hybrid_host_used_bytes =
             hybrid.host_slab_bytes * (hybrid.host_slabs - hybrid.host_free_slabs);
         out.host_kv_occupied_bytes         = out.hybrid_host_used_bytes;
+        out.host_kv_occupied_entries       = hybrid.host_slabs - hybrid.host_free_slabs;
         out.hybrid_snapshot_hits           = hybrid.snapshot_hits;
         out.hybrid_reused_tokens           = hybrid.reused_tokens;
         out.hybrid_blocks_inserted         = hybrid.blocks_inserted;

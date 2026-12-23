@@ -583,6 +583,7 @@ struct FakePhysicalUsage {
     std::uint32_t device_main_kv_lease_pages    = 0;
     std::uint32_t device_backend_kv_lease_pages = 0;
     std::size_t host_kv_bytes                   = 0;
+    std::uint32_t host_kv_extent_count          = 0;
 };
 
 class FakeProgram;
@@ -4783,6 +4784,7 @@ void test_backfill_proof_and_stats_follow_program_revision() {
         .device_main_kv_lease_pages    = 4,
         .device_backend_kv_lease_pages = 2,
         .host_kv_bytes                 = 4096,
+        .host_kv_extent_count          = 7,
     };
     RuntimeStats stats;
     manager.populate_runtime_stats(program, stats);
@@ -4790,7 +4792,8 @@ void test_backfill_proof_and_stats_follow_program_revision() {
                 stats.device_main_kv_occupied_pages == 11 &&
                 stats.device_backend_kv_occupied_pages == 5 &&
                 stats.device_main_kv_lease_pages == 4 && stats.device_backend_kv_lease_pages == 2 &&
-                stats.host_kv_occupied_bytes == 4096,
+                stats.host_kv_occupied_bytes == 4096 &&
+                stats.host_kv_occupied_entries == 7,
             "runtime physical gauges did not come directly from Program");
 }
 
